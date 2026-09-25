@@ -101,6 +101,9 @@ struct Slot {
     /// across reuse, which is what makes a stale handle detectable.
     mesh: Option<GpuMesh3D>,
     generation: u32,
+    /// How strongly the shader adds procedural surface detail to this
+    /// mesh; 0 for none. See [`MeshStore::set_detail`].
+    detail: f32,
 }
 
 /// Uploaded meshes, addressed by [`MeshHandle`].
@@ -146,11 +149,13 @@ impl MeshStore {
             // differs from every handle handed out before it.
             slot.generation = slot.generation.wrapping_add(1);
             slot.mesh = Some(gpu);
+            // A new mesh in an old slot starts plain, whatever was there.
+            slot.detail = 0.0;
             return Ok(MeshHandle { index, generation: slot.generation });
         }
 
         let index = self.slots.len() as u32;
-        self.slots.push(Slot { mesh: Some(gpu), generation: 0 });
+        self.slots.push(Slot { mesh: Some(gpu), generation: 0, detail: 0.0 });
         Ok(MeshHandle { index, generation: 0 })
     }
 
@@ -175,6 +180,35 @@ impl MeshStore {
             self.slots[handle.index as usize].mesh = Some(gpu);
         }
         Ok(())
+    }
+
+    /// Give a mesh procedural surface detail: grain, mottling, strata and
+    /// cracks computed per pixel from the world position, with bumps that
+    /// catch the light. `strength` scales it all; 0 turns it off, which is
+    /// how every mesh starts.
+    ///
+    /// A detailed mesh's vertex `uv` is read as the detail's two
+    /// parameters, not as texture coordinates: `u` is **roughness** (grain
+    /// and mottling, 0 smooth to 1 rough) and `v` is **layering** (fine
+    /// horizontal strata and cracks, as on a rock face, 0 to 1). Both
+    /// interpolate across a triangle, so neighbouring surfaces blend.
+    ///
+    /// Kept through [`Self::replace`], so a remeshed chunk stays detailed.
+    /// Returns whether the handle named a live mesh.
+    pub fn set_detail(&mut self, handle: MeshHandle, strength: f32) -> bool {
+        if !self.contains(handle) {
+            return false;
+        }
+        self.slots[handle.index as usize].detail = strength.max(0.0);
+        true
+    }
+
+    /// The mesh's surface detail strength; 0 for a stale handle.
+    pub fn detail(&self, handle: MeshHandle) -> f32 {
+        match self.slots.get(handle.index as usize) {
+            Some(slot) if slot.generation == handle.generation && slot.mesh.is_some() => slot.detail,
+            _ => 0.0,
+        }
     }
 
     /// Whether this handle still names a live mesh.
@@ -292,7 +326,7 @@ mod tests {
         let mut store = MeshStore::new();
         // No device needed to exercise the slot bookkeeping: insert the
         // slots by hand, which is what `insert` does around the upload.
-        store.slots.push(Slot { mesh: None, generation: 0 });
+        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0 });
         let stale = MeshHandle { index: 0, generation: 0 };
 
         // Occupy, free, then reoccupy the same index.
@@ -305,10 +339,23 @@ mod tests {
         );
     }
 
+    /// Detail fails closed like everything else a handle does: a stale
+    /// handle can't turn it on for whatever holds the slot now, and reads
+    /// as plain.
+    #[test]
+    fn a_stale_handle_neither_sets_nor_reads_detail() {
+        let mut store = MeshStore::new();
+        store.slots.push(Slot { mesh: None, generation: 1, detail: 0.7 });
+        let stale = MeshHandle { index: 0, generation: 0 };
+        assert!(!store.set_detail(stale, 1.0));
+        assert_eq!(store.detail(stale), 0.0);
+        assert_eq!(store.slots[0].detail, 0.7, "the slot's own detail is untouched");
+    }
+
     #[test]
     fn removing_twice_reports_the_second_as_a_no_op() {
         let mut store = MeshStore::new();
-        store.slots.push(Slot { mesh: None, generation: 0 });
+        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0 });
         let h = MeshHandle { index: 0, generation: 0 };
         // Slot holds no mesh, so the first remove already reports false.
         assert!(!store.remove(h));

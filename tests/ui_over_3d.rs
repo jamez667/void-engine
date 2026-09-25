@@ -116,16 +116,19 @@ fn render(gpu: &Gpu, mesh: &Mesh3D, cam3d: &Camera3D, ui: Option<&Batch>) -> Vec
         make_cam(Camera2D::new(Vec2::new(W as f32, H as f32)).build_uniform(), "camera_2d");
 
     // ---- 3D pipeline ----------------------------------------------------
-    let instance_bgl = common::uniform_bgl(gpu, wgpu::ShaderStages::VERTEX);
+    // The fragment stage reads the surface detail strength.
+    let instance_bgl = common::uniform_bgl(gpu, wgpu::ShaderStages::VERTEX_FRAGMENT);
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct Instance {
         model: [[f32; 4]; 4],
         tint: [f32; 4],
+        detail: [f32; 4],
     }
     let inst = Instance {
         model: glam::Mat4::IDENTITY.to_cols_array_2d(),
         tint: [1.0; 4],
+        detail: [0.0; 4],
     };
     let inst_buf = gpu
         .device
@@ -312,10 +315,12 @@ fn neutral_shadow(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
     struct ShadowUniform {
         light_view_proj: [[f32; 4]; 4],
         light_dir_ambient: [f32; 4],
+        eye: [f32; 4],
     }
     let u = ShadowUniform {
         light_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
         light_dir_ambient: [0.32, 0.43, 0.84, 0.25],
+        eye: [0.0; 4],
     };
     let buf = gpu
         .device

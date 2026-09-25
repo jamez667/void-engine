@@ -86,17 +86,20 @@ impl Default for PointLightsUniform {
     }
 }
 
-/// Per-instance transform and tint. Must match `InstanceUniform` in
-/// `shader3d.wgsl`.
+/// Per-instance transform, tint and surface detail. Must match
+/// `InstanceUniform` in `shader3d.wgsl`.
 ///
-/// 80 bytes: a 64-byte matrix and a 16-byte tint, both naturally aligned,
-/// so unlike `LightUniform` this needs no explicit tail padding to satisfy
-/// std140.
+/// 96 bytes: a 64-byte matrix and two 16-byte vectors, all naturally
+/// aligned, so unlike `LightUniform` this needs no explicit tail padding
+/// to satisfy std140.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub(super) struct InstanceUniform {
     pub model: [[f32; 4]; 4],
     pub tint: [f32; 4],
+    /// `x`: the mesh's surface detail strength, 0 for none (see
+    /// `MeshStore::set_detail`). The rest is spare.
+    pub detail: [f32; 4],
 }
 
 /// A mesh that lives on the GPU.
@@ -189,7 +192,7 @@ impl Render3D {
             source: wgpu::ShaderSource::Wgsl(include_str!("shader3d.wgsl").into()),
         });
         // Slot size for the instance ring, rounded to the device's
-        // alignment — nearly always 256 bytes against an 80-byte struct.
+        // alignment — nearly always 256 bytes against a 96-byte struct.
         // Same shape as the per-light ring in `lights.rs`.
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let raw = std::mem::size_of::<InstanceUniform>() as u64;
@@ -199,7 +202,10 @@ impl Render3D {
             label: Some("render3d_instance_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                // The fragment stage reads the surface detail strength, and
+                // branches on it: a uniform, so the derivatives inside the
+                // branch are allowed, which a varying would not be.
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,

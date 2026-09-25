@@ -430,6 +430,14 @@ impl Renderer {
         self.meshes.replace(&self.gpu.device, handle, mesh)
     }
 
+    /// Give a retained mesh procedural surface detail, drawn per pixel from
+    /// the world position. Its vertex `uv` then carries the detail's
+    /// parameters; see [`mesh_store::MeshStore::set_detail`].
+    #[cfg(feature = "render3d")]
+    pub fn set_mesh_detail(&mut self, handle: mesh_store::MeshHandle, strength: f32) -> bool {
+        self.meshes.set_detail(handle, strength)
+    }
+
     /// Free a retained mesh. Handles to it stop resolving.
     #[cfg(feature = "render3d")]
     pub fn remove_mesh(&mut self, handle: mesh_store::MeshHandle) -> bool {

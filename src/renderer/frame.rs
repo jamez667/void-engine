@@ -218,6 +218,7 @@ impl Renderer {
                         let u = super::render3d::InstanceUniform {
                             model: d.model.to_cols_array_2d(),
                             tint: d.color,
+                            detail: [self.meshes.detail(d.handle), 0.0, 0.0, 0.0],
                         };
                         self.gpu.queue.write_buffer(
                             &r3d.instance_buffer,
@@ -252,9 +253,11 @@ impl Renderer {
                 );
 
                 let d = dir.normalize_or_zero();
+                let eye = self.camera_3d.as_ref().map_or(glam::Vec3::ZERO, |c| c.position.as_vec3());
                 let u = super::shadow3d::ShadowUniform {
                     light_view_proj: m.to_cols_array_2d(),
                     light_dir_ambient: [d.x, d.y, d.z, self.ambient_3d],
+                    eye: [eye.x, eye.y, eye.z, 0.0],
                 };
                 self.gpu
                     .queue

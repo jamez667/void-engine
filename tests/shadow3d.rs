@@ -58,6 +58,7 @@ fn camera() -> Camera3D {
 struct ShadowUniform {
     light_view_proj: [[f32; 4]; 4],
     light_dir_ambient: [f32; 4],
+    eye: [f32; 4],
 }
 
 #[repr(C)]
@@ -65,6 +66,7 @@ struct ShadowUniform {
 struct Instance {
     model: [[f32; 4]; 4],
     tint: [f32; 4],
+    detail: [f32; 4],
 }
 
 /// Run both passes and read back the frame.
@@ -112,7 +114,8 @@ fn render(gpu: &Gpu, floor: &Mesh3D, caster: Option<&Mesh3D>, cam: &Camera3D) ->
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                // The fragment stage reads the surface detail strength.
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -148,6 +151,7 @@ fn render(gpu: &Gpu, floor: &Mesh3D, caster: Option<&Mesh3D>, cam: &Camera3D) ->
     let identity = Instance {
         model: Mat4::IDENTITY.to_cols_array_2d(),
         tint: [1.0; 4],
+        detail: [0.0; 4],
     };
     let instance_buf = gpu
         .device
@@ -229,6 +233,7 @@ fn render(gpu: &Gpu, floor: &Mesh3D, caster: Option<&Mesh3D>, cam: &Camera3D) ->
             let d = LIGHT_DIR.normalize();
             [d.x, d.y, d.z, 0.25]
         },
+        eye: [0.0; 4],
     };
     let shadow_ubuf = gpu
         .device

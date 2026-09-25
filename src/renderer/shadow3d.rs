@@ -76,6 +76,10 @@ pub(super) struct ShadowUniform {
     /// Direction *toward* the light, normalised. `w` carries the ambient
     /// floor, which keeps the block at 16 bytes without a pad field.
     pub light_dir_ambient: [f32; 4],
+    /// The eye's absolute world position (`w` unused). Everything else is
+    /// camera-relative; surface detail adds this back so its patterns stay
+    /// fixed to the world instead of sliding with the camera.
+    pub eye: [f32; 4],
 }
 
 /// Build the light's view-projection for a directional light.
@@ -419,6 +423,6 @@ mod tests {
     fn the_shadow_uniform_needs_no_trailing_padding() {
         let size = std::mem::size_of::<ShadowUniform>();
         assert_eq!(size % 16, 0, "ShadowUniform is {size} bytes, not a multiple of 16");
-        assert_eq!(size, 80, "4x4 matrix (64) + vec4 (16)");
+        assert_eq!(size, 96, "4x4 matrix (64) + two vec4s (32)");
     }
 }

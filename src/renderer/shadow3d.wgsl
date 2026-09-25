@@ -19,6 +19,7 @@ struct CameraUniform {
 struct InstanceUniform {
     model: mat4x4<f32>,
     tint: vec4<f32>,
+    detail: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> light: CameraUniform;

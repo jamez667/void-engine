@@ -36,6 +36,8 @@ struct InstanceUniform {
     // Multiplied into the vertex colour, so one grey mesh can be drawn as
     // many differently tinted objects without re-uploading its vertices.
     tint: vec4<f32>,
+    // x: surface detail strength, 0 for none. See `surface_detail`.
+    detail: vec4<f32>,
 };
 
 @group(1) @binding(0) var<uniform> instance: InstanceUniform;
@@ -50,6 +52,9 @@ struct ShadowUniform {
     light_view_proj: mat4x4<f32>,
     // xyz = direction toward the light (normalised), w = ambient floor.
     light_dir_ambient: vec4<f32>,
+    // xyz = the eye's absolute world position. Everything else here is
+    // camera-relative; surface detail adds this back to stay put.
+    eye: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> shadow: ShadowUniform;
@@ -181,12 +186,144 @@ fn point_light_contribution(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return total;
 }
 
+// ---- surface detail ---------------------------------------------------
+//
+// A mesh drawn with detail (`MeshStore::set_detail`) gets texture computed
+// per pixel instead of read from an image: layers of 3D value noise in
+// absolute world space, so there are no UVs to stretch down a cliff and no
+// tile to repeat. The vertex `uv` carries two parameters instead of
+// texture coordinates, which interpolate so neighbouring surfaces blend:
+//
+//   u  roughness  grain at a few centimetres, lumps at a few tens, and
+//                 mottling at a metre or two: soft ground
+//   v  layering   rock: horizontal strata, and stones with cracks between
+//                 them, small underfoot and big blocks in a wall
+//
+// Each layer fades out as it shrinks below a pixel (the same idea as the
+// 2D path's anti-aliasing fade), so the far ground is calm rather than a
+// shimmer. The layers darken and lighten the colour, and bend the normal
+// through the screen-space derivatives of a matching height, so the light
+// catches them.
+
+fn hash3(c: vec3<i32>) -> f32 {
+    var h = bitcast<u32>(c.x) * 0x8da6b343u ^ bitcast<u32>(c.y) * 0xd8163841u ^ bitcast<u32>(c.z) * 0xcb1ab31fu;
+    h = (h ^ (h >> 13u)) * 0x5bd1e995u;
+    h = h ^ (h >> 15u);
+    return f32(h) * (1.0 / 4294967295.0);
+}
+
+/// Smooth value noise in 0..1.
+fn value_noise3(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let x00 = mix(hash3(i), hash3(i + vec3<i32>(1, 0, 0)), u.x);
+    let x10 = mix(hash3(i + vec3<i32>(0, 1, 0)), hash3(i + vec3<i32>(1, 1, 0)), u.x);
+    let x01 = mix(hash3(i + vec3<i32>(0, 0, 1)), hash3(i + vec3<i32>(1, 0, 1)), u.x);
+    let x11 = mix(hash3(i + vec3<i32>(0, 1, 1)), hash3(i + vec3<i32>(1, 1, 1)), u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+/// How much of a layer with features `size` metres across survives at
+/// `footprint` metres a pixel: all of it while it spans several pixels,
+/// none once it's smaller than one.
+fn keep(size: f32, footprint: f32) -> f32 {
+    return 1.0 - smoothstep(size * 0.25, size, footprint);
+}
+
+/// Cellular noise on a plane: how far `q` is from the edge between its
+/// cell and the next (0 on the edge), and a random 0..1 for its cell.
+/// Cracks run along the edges, and each cell is a stone of its own shade.
+fn cells(q: vec2<f32>) -> vec2<f32> {
+    let i = vec2<i32>(floor(q));
+    let f = fract(q);
+    var f1 = 8.0;
+    var f2 = 8.0;
+    var id = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let c = i + vec2<i32>(x, y);
+            let jitter = vec2<f32>(hash3(vec3<i32>(c, 11)), hash3(vec3<i32>(c, 23)));
+            let d = length(vec2<f32>(f32(x), f32(y)) + jitter - f);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+                id = hash3(vec3<i32>(c, 37));
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return vec2<f32>(f2 - f1, id);
+}
+
+/// The detail at absolute world point `p` on a surface facing `n`: `x` is
+/// a height, in metres, for the bumps, and `y` multiplies the colour.
+fn surface_detail(p: vec3<f32>, n: vec3<f32>, rough: f32, layer: f32, footprint: f32) -> vec2<f32> {
+    let grain = (value_noise3(p * 14.0) - 0.5) * keep(0.07, footprint);
+    let lumps = (value_noise3(p * 3.1 + 17.3) - 0.5 + 0.5 * (value_noise3(p * 6.3 + 3.3) - 0.5)) * keep(0.32, footprint);
+    let mottle = (value_noise3(p * 0.65 + 41.9) - 0.5) * keep(1.5, footprint);
+
+    // Stones and cracks, on the plane the surface faces most: the ground
+    // from above, a wall from the side, where the blocks lie in beds
+    // longer than they are tall.
+    var q: vec2<f32>;
+    var size = 0.7;
+    if (abs(n.z) > 0.7) {
+        q = p.xy;
+    } else if (abs(n.x) > abs(n.y)) {
+        q = vec2<f32>(p.y, p.z * 1.8);
+        size = 1.6;
+    } else {
+        q = vec2<f32>(p.x, p.z * 1.8);
+        size = 1.6;
+    }
+    // Warped, so the cells are irregular stones rather than laid paving.
+    let warp = vec2<f32>(value_noise3(p * 0.9) - 0.5, value_noise3(p * 0.9 + 9.1) - 0.5);
+    let c = cells(q / size + warp * 0.9);
+    let crack = (1.0 - smoothstep(0.0, 0.07, c.x)) * keep(0.1, footprint);
+    let stone = (c.y - 0.5) * keep(0.7, footprint);
+    let dome = min(c.x, 0.25) * keep(0.7, footprint);
+
+    // Strata: bands along the horizontal, of uneven thickness and tone.
+    let strata = (value_noise3(vec3<f32>(p.xy * 0.02, p.z * 2.8)) - 0.5) * keep(0.35, footprint);
+
+    // Roughness is soft texture; layering is rock, with its beds, stones
+    // and cracks.
+    let height = rough * (0.03 * grain + 0.12 * lumps) + layer * (0.05 * strata + 0.08 * dome - 0.06 * crack);
+    let shade = 1.0
+        + rough * (0.4 * grain + 0.35 * lumps + 0.3 * mottle)
+        + layer * (0.45 * strata + 0.3 * stone - 0.5 * crack);
+    return vec2<f32>(height, shade);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Interpolating unit normals across a triangle denormalises them, so
     // renormalise before the dot or shading drifts across large faces.
-    let n = normalize(in.normal);
+    var n = normalize(in.normal);
     let ambient = shadow.light_dir_ambient.w;
+
+    // Surface detail. The derivatives are taken out here, where control
+    // flow is uniform, as WGSL requires; the branch below is on a uniform
+    // too, so the derivatives inside it are allowed.
+    let p = in.world_pos + shadow.eye.xyz;
+    let dpx = dpdx(p);
+    let dpy = dpdy(p);
+    var colour = in.color.rgb;
+    if (instance.detail.x > 0.0) {
+        let footprint = max(length(dpx), length(dpy));
+        let strength = instance.detail.x;
+        let d = surface_detail(p, n, in.uv.x * strength, in.uv.y * strength, footprint);
+        colour = colour * max(d.y, 0.0);
+        // Bump: bend the normal by the height's surface gradient
+        // (Mikkelsen's method), from its screen-space derivatives.
+        let r1 = cross(dpy, n);
+        let r2 = cross(n, dpx);
+        let det = dot(dpx, r1);
+        let grad = (dpdx(d.x) * r1 + dpdy(d.x) * r2) / select(det, 1e-8, abs(det) < 1e-8);
+        n = normalize(n - grad);
+    }
 
     // Directional term, gated by the shadow map. Only the *direct* light
     // is shadowed: ambient and point lights are not, which is what keeps
@@ -197,5 +334,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let lit = ambient + (1.0 - ambient) * direct;
     let shade = vec3<f32>(lit) + point_light_contribution(in.world_pos, n);
 
-    return vec4<f32>(in.color.rgb * shade, in.color.a);
+    return vec4<f32>(colour * shade, in.color.a);
 }
