@@ -215,8 +215,8 @@ steps:
       - |
         out=$(cargo test --lib terrain::heightfield:: 2>&1)
         echo "$out"
-        echo "$out" | grep -q "11 passed" || {
-          echo "expected 11 heightfield tests"
+        echo "$out" | grep -q "12 passed" || {
+          echo "expected 12 heightfield tests"
           exit 1
         }
       - |
@@ -235,8 +235,8 @@ steps:
       - |
         out=$(cargo test --lib physics3d:: 2>&1)
         echo "$out"
-        echo "$out" | grep -q "41 passed" || {
-          echo "expected 41 rigid-body tests"
+        echo "$out" | grep -q "44 passed" || {
+          echo "expected 44 rigid-body tests"
           exit 1
         }
 
@@ -253,8 +253,8 @@ steps:
       - |
         out=$(cargo test --lib --features render3d renderer:: 2>&1)
         echo "$out"
-        echo "$out" | grep -q "33 passed" || {
-          echo "expected 33 renderer tests; the render3d cfg gate may be wrong"
+        echo "$out" | grep -q "35 passed" || {
+          echo "expected 35 renderer tests; the render3d cfg gate may be wrong"
           exit 1
         }
 

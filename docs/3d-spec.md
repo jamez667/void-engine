@@ -74,9 +74,24 @@ These are real and reduce the work materially:
 - **`ShadowPass::write_mask_camera`** (`shadow.rs:354-365`) already drives a
   *second, different* projection through the *same* `camera_bgl` layout —
   exactly the shape a shadow-map light-space matrix needs.
-- **Terrain is already a 2.5D heightfield** (`Vec2 -> f32`), though entirely
-  disconnected from the simulation: nothing in `physics`, `collision` or
-  `components` reads a height, and `Transform2D` has no elevation field.
+- **Terrain is a 2.5D heightfield the simulation stands on.** The noise
+  functions (`Vec2 -> f32`) generate it; `terrain::Heightfield` samples the
+  result into an editable grid that everything else reads:
+  - `collision::narrow3d::obb_vs_heightfield` gives boxes per-point ground
+    contacts. The terrain is one static body kept *out* of the broadphase
+    grid (a world-sized entry would fill every cell); a game tests each body
+    against the field directly.
+  - `ai3d` takes the field by reference each tick. `NavPlane` is the grid's
+    XY layout only; tile centres, the grounded check, fork heights
+    (`mast_base`), tilt, stack matching and creep velocities all read the
+    ground where they are, and `JobBoard::level_spots` flattens a pad under
+    each storage spot. Walking lays its push along the ground and cancels
+    the slope's pull (`steering_force_on`).
+  - `Mesh3D::push_heightfield` draws exactly the triangles bodies rest on,
+    chunked by `Heightfield::chunks`; an edit's `take_dirty` rectangle says
+    which chunks to rebuild and which resting bodies to wake.
+  - Known gap: the shadow pass culls front faces, so an open terrain sheet
+    receives shadows but does not cast them onto itself.
 
 ## 3. What has no 3D equivalent (the real cost)
 

@@ -307,6 +307,28 @@ impl Heightfield {
         self.reshape(centre, radius, |d, old| old + delta * (1.0 - ease(d / radius)));
     }
 
+    /// The grid cut into chunks of at most `cells` cells a side, as sample
+    /// rectangles.
+    ///
+    /// Neighbouring chunks share their edge samples, so meshes built from
+    /// them meet without a crack; a chunk whose rectangle overlaps
+    /// [`Heightfield::take_dirty`]'s is the one to rebuild after an edit.
+    pub fn chunks(&self, cells: u32) -> Vec<SampleRect> {
+        let cells = cells.max(1);
+        let (nx, ny) = self.dims;
+        let mut out = Vec::new();
+        let mut j = 0;
+        while j < ny - 1 {
+            let mut i = 0;
+            while i < nx - 1 {
+                out.push(SampleRect { min: (i, j), max: ((i + cells).min(nx - 1), (j + cells).min(ny - 1)) });
+                i += cells;
+            }
+            j += cells;
+        }
+        out
+    }
+
     /// The samples edited since the last call, if any, and clear the record.
     pub fn take_dirty(&mut self) -> Option<SampleRect> {
         self.dirty.take()
@@ -461,5 +483,23 @@ mod tests {
         let a = SampleRect { min: (0, 0), max: (3, 3) };
         assert!(a.overlaps(SampleRect { min: (3, 3), max: (5, 5) }));
         assert!(!a.overlaps(SampleRect { min: (4, 0), max: (5, 3) }));
+    }
+
+    #[test]
+    fn chunks_cover_every_cell_once_and_share_their_edges() {
+        let f = Heightfield::from_fn(DVec2::ZERO, 1.0, (10, 7), |_| 0.0);
+        let chunks = f.chunks(4);
+        assert_eq!(chunks.len(), 3 * 2);
+        let mut cells = vec![0u32; 9 * 6];
+        for c in &chunks {
+            for j in c.min.1..c.max.1 {
+                for i in c.min.0..c.max.0 {
+                    cells[(i + j * 9) as usize] += 1;
+                }
+            }
+        }
+        assert!(cells.iter().all(|&n| n == 1), "{cells:?}");
+        assert_eq!(chunks[0].max, (4, 4));
+        assert_eq!(chunks[1].min, (4, 0), "neighbours share the edge column");
     }
 }

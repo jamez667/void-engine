@@ -27,7 +27,9 @@
 //! `GpuMesh3D` (in `render3d.rs`) is what it becomes once uploaded.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3};
+use glam::{DVec3, Vec2, Vec3};
+
+use crate::terrain::{Heightfield, SampleRect};
 
 /// A single 3D vertex: position, normal, uv, colour.
 ///
@@ -209,6 +211,60 @@ impl Mesh3D {
         }
     }
 
+    /// Append the part of a heightfield covering `samples`, as the same
+    /// triangles [`Heightfield::height`] interpolates across, so what is
+    /// drawn is exactly what a body rests on.
+    ///
+    /// Positions are relative to `origin` and computed in `f64` before the
+    /// cast, so a chunk far from the world origin keeps its precision:
+    /// place the mesh with a model matrix at `origin - camera`, the same
+    /// camera-relative contract every other mesh follows.
+    ///
+    /// Vertices are shared between the triangles around them and carry the
+    /// ground's *smoothed* normal, so hills shade as hills rather than as
+    /// facets. `colour` picks each vertex's colour from its world position
+    /// and that normal — height bands, slope, whatever the game wants.
+    ///
+    /// Wound counter-clockwise seen from above, the side back-face culling
+    /// keeps.
+    pub fn push_heightfield(
+        &mut self,
+        field: &Heightfield,
+        samples: SampleRect,
+        origin: DVec3,
+        colour: impl Fn(DVec3, DVec3) -> [f32; 4],
+    ) {
+        let (nx, ny) = field.dims();
+        let (i0, j0) = (samples.min.0.min(nx - 1), samples.min.1.min(ny - 1));
+        let (i1, j1) = (samples.max.0.min(nx - 1), samples.max.1.min(ny - 1));
+        if i1 <= i0 || j1 <= j0 {
+            return;
+        }
+        let w = i1 - i0 + 1;
+        let base = self.vertices.len() as u32;
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let xy = field.sample_pos(i, j);
+                let world = DVec3::new(xy.x, xy.y, field.sample(i, j));
+                let n = field.smooth_normal(xy, field.spacing());
+                self.vertices.push(Vertex3D::new(
+                    (world - origin).as_vec3(),
+                    n.as_vec3(),
+                    Vec2::new((i - i0) as f32, (j - j0) as f32),
+                    colour(world, n),
+                ));
+            }
+        }
+        let at = |i: u32, j: u32| base + (i - i0) + (j - j0) * w;
+        for j in j0..j1 {
+            for i in i0..i1 {
+                // Split along (0,0)-(1,1), matching `Heightfield`.
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                self.indices.extend([a, b, c, a, c, d]);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
@@ -322,5 +378,50 @@ mod tests {
                 "face at {pos:?} has inward normal {n:?} — it would be culled",
             );
         }
+    }
+
+    /// The drawn surface is the collision surface: every triangle's
+    /// vertices sit on the field, the split matches `Heightfield::height`,
+    /// and every face points up, so culling keeps it.
+    #[test]
+    fn a_heightfield_mesh_is_the_surface_bodies_rest_on() {
+        let mut f = Heightfield::from_fn(glam::DVec2::new(10.0, -4.0), 0.5, (6, 5), |p| (p.x * 0.7).sin() + 0.2 * p.y);
+        f.set(2, 2, 3.0); // a spike, so the diagonal choice matters
+        let origin = DVec3::new(10.0, -4.0, 0.0);
+        let mut m = Mesh3D::new();
+        m.push_heightfield(&f, SampleRect { min: (0, 0), max: (5, 4) }, origin, |_, _| [1.0; 4]);
+        assert_eq!(m.vertices.len(), 30);
+        assert_eq!(m.triangle_count(), 5 * 4 * 2);
+        for tri in m.indices.chunks(3) {
+            let p: Vec<Vec3> = tri.iter().map(|&k| m.vertices[k as usize].pos.into()).collect();
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            assert!(n.z > 0.0, "triangle {tri:?} faces down and would be culled");
+            // The centroid lies on the field's own interpolated surface.
+            let c = (p[0] + p[1] + p[2]) / 3.0;
+            let world = origin + c.as_dvec3();
+            let want = f.height(glam::DVec2::new(world.x, world.y));
+            assert!((world.z - want).abs() < 1e-4, "centroid {world:?} off the surface by {}", world.z - want);
+        }
+        for v in &m.vertices {
+            let n: Vec3 = v.normal.into();
+            assert!((n.length() - 1.0).abs() < 1e-5 && n.z > 0.0);
+        }
+    }
+
+    /// Two chunks sharing an edge share its samples exactly, so there is
+    /// no crack between them.
+    #[test]
+    fn neighbouring_heightfield_chunks_meet_without_a_crack() {
+        let f = Heightfield::from_fn(glam::DVec2::ZERO, 1.0, (9, 5), |p| p.x * p.y * 0.1);
+        let (mut a, mut b) = (Mesh3D::new(), Mesh3D::new());
+        a.push_heightfield(&f, SampleRect { min: (0, 0), max: (4, 4) }, DVec3::ZERO, |_, _| [1.0; 4]);
+        b.push_heightfield(&f, SampleRect { min: (4, 0), max: (8, 4) }, DVec3::ZERO, |_, _| [1.0; 4]);
+        let edge = |m: &Mesh3D| -> Vec<[f32; 3]> {
+            let mut e: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.pos).filter(|p| p[0] == 4.0).collect();
+            e.sort_by(|x, y| x[1].total_cmp(&y[1]));
+            e
+        };
+        assert_eq!(edge(&a), edge(&b));
+        assert_eq!(edge(&a).len(), 5);
     }
 }
