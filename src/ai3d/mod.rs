@@ -55,12 +55,12 @@ pub use agent::{Agent3D, AgentState, PROGRESS_EPSILON, STALL_TIMEOUT};
 pub use jobs::{Job, JobBoard, Spot, SpotId};
 pub use nav::{plan_path, NavPath, NavPlane};
 pub use steer::{
-    desired_speed, steering_force, steering_force_avoiding, WalkTuning3D,
+    along_ground, desired_speed, steering_force, steering_force_avoiding, steering_force_on,
+    WalkTuning3D,
 };
 pub use task::{
-    along_ground, drive_stacker, fork_height_for_layer, mast_base, CarryPose, CrateId, CrateInfo, Forks,
-    StackAction, GROUND_FOOTPRINT,
-    StackState, StackTask, StackTuning, FORK_REACH, FORK_THICKNESS,
+    drive_stacker, fork_height_for_layer, mast_base, CarryPose, CrateId, CrateInfo, Forks,
+    StackAction, StackState, StackTask, StackTuning, FORK_REACH, FORK_THICKNESS, GROUND_FOOTPRINT,
 };
 
 /// Advance one agent by one tick, applying its walk force to `body`.
@@ -171,7 +171,11 @@ pub fn drive_agent(
     // force, because the force is a velocity error and rotating an error
     // steers nothing once the agent is up to speed.
     // `steering_force_avoiding` documents the measurement.
-    let force = steering_force_avoiding(
+    //
+    // Against the ground's own up, averaged over the agent's footprint so
+    // the push does not jerk at every triangle edge it drives over.
+    let ground_n = ground.smooth_normal(glam::DVec2::new(pos.x, pos.y), GROUND_FOOTPRINT);
+    let force = steering_force_on(
         pos,
         velocity.linear,
         target,
@@ -180,6 +184,7 @@ pub fn drive_agent(
         agent.tuning,
         &agent.obstacles,
         agent.avoid,
+        ground_n,
     );
 
     if force == DVec3::ZERO {
@@ -362,6 +367,25 @@ mod tests {
         /// An agent standing on level ground at z = 0.
         fn new(start: DVec3) -> Self {
             Self::with_shape(start, AGENT_MASS, [AGENT_HW, AGENT_HW, AGENT_HH])
+        }
+
+        /// The same agent on other ground, seated square on it at `col`,
+        /// `row` rather than dropped in level.
+        fn on(ground: Heightfield, p: NavPlane, col: i32, row: i32) -> Self {
+            let c = p.tile_center(col, row, &ground);
+            let n = ground.smooth_normal(glam::DVec2::new(c.x, c.y), GROUND_FOOTPRINT);
+            let mut w = Self::new(c + n * (AGENT_HH + 0.002));
+            w.transforms[0].rot = glam::Quat::from_rotation_arc(glam::Vec3::Z, n.as_vec3());
+            w.ground = ground;
+            w
+        }
+
+        /// How far the agent leans off the ground's up, in degrees.
+        fn lean_deg(&self) -> f64 {
+            let pos = self.pos();
+            let n = self.ground.smooth_normal(glam::DVec2::new(pos.x, pos.y), GROUND_FOOTPRINT);
+            let up = (self.transforms[0].rot * glam::Vec3::Z).as_dvec3();
+            up.dot(n).clamp(-1.0, 1.0).acos().to_degrees()
         }
 
         fn pos(&self) -> DVec3 {
@@ -590,6 +614,71 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A steady 10 degree hill rising toward +x, across the whole grid.
+    fn ramp() -> Heightfield {
+        let t = 10f64.to_radians().tan();
+        Heightfield::from_fn(glam::DVec2::splat(-12.0), 0.5, (49, 49), |q| q.x * t)
+    }
+
+    /// Walk from one tile to another on `ground`: whether the agent
+    /// arrived, how far it ended from the goal, how long it took, and the
+    /// most it leaned off the ground.
+    fn walk_on(ground: Heightfield, from: (i32, i32), to: (i32, i32)) -> (bool, f64, f64, f64) {
+        let p = plane();
+        let mut w = World::on(ground, p, from.0, from.1);
+        let goal = p.tile_center(to.0, to.1, &w.ground);
+        let mut a = Agent3D::new(tuning());
+        a.set_goal(goal);
+        assert!(replan(&mut a, p, &OpenFloor, w.pos(), &HashSet::new()));
+        let (mut worst, mut ticks) = (0.0f64, 0u32);
+        while ticks < 60 * 20 && a.state != AgentState::Arrived {
+            w.tick(&mut a, 1.0 / 60.0);
+            worst = worst.max(w.lean_deg());
+            ticks += 1;
+        }
+        // Let it come to rest, still leaning on the ground's up.
+        for _ in 0..120 {
+            w.tick(&mut a, 1.0 / 60.0);
+            worst = worst.max(w.lean_deg());
+        }
+        let off = (w.pos() - goal).truncate().length();
+        (a.state == AgentState::Arrived, off, ticks as f64 / 60.0, worst)
+    }
+
+    /// Up a 10 degree hill: the agent gets there, in about the time the
+    /// same walk takes on the flat, and stays square to the slope. Without
+    /// the push laid along the ground and the slope's pull cancelled, it
+    /// crawls: a proportional controller falls `g*sin/k` behind, and the
+    /// part of a horizontal push that goes into the hill does nothing.
+    #[test]
+    fn an_agent_climbs_a_hill_to_its_goal() {
+        let (_, _, flat_time, _) = walk_on(ground(), (1, 3), (7, 3));
+        let (arrived, off, time, lean) = walk_on(ramp(), (1, 3), (7, 3));
+        assert!(arrived, "never arrived; ended {off:.2} m out after {time:.1} s");
+        assert!(off <= tuning().goal_radius * 1.5, "stopped {off:.2} m from the goal");
+        assert!(time < flat_time * 1.3, "took {time:.1} s against {flat_time:.1} s on the flat");
+        assert!(lean < 2.0, "leaned {lean:.2} degrees off the slope");
+    }
+
+    /// Down the same hill: gravity must not carry the agent past its
+    /// goal, and it must stay put once there.
+    #[test]
+    fn an_agent_descends_a_hill_without_running_away() {
+        let (arrived, off, time, lean) = walk_on(ramp(), (7, 3), (1, 3));
+        assert!(arrived, "never arrived; ended {off:.2} m out after {time:.1} s");
+        assert!(off <= tuning().goal_radius * 1.5, "ran {off:.2} m past or short of the goal");
+        assert!(lean < 2.0, "leaned {lean:.2} degrees off the slope");
+    }
+
+    /// Across the slope the push must not drift downhill.
+    #[test]
+    fn an_agent_crossing_a_hill_holds_its_line() {
+        // Along +y on a hill that rises toward +x: every step is level.
+        let (arrived, off, _, lean) = walk_on(ramp(), (4, 0), (4, 6));
+        assert!(arrived && off <= tuning().goal_radius * 1.5, "ended {off:.2} m out");
+        assert!(lean < 2.0, "leaned {lean:.2} degrees off the slope");
     }
 
     /// The walk force must impart **no spin at all**.

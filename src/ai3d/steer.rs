@@ -52,11 +52,18 @@ pub struct WalkTuning3D {
     /// Distance from the goal at which the agent is done and stops
     /// steering entirely.
     pub goal_radius: f64,
-    /// How far above the floor plane the agent may be and still walk.
+    /// How far above the ground under it the agent may be and still walk.
     ///
     /// An airborne agent has no traction, and a horizontal force on one
     /// is pure fantasy — it would let an agent steer itself mid-fall.
     pub ground_tolerance: f64,
+    /// The steepest ground the agent is expected to climb, in degrees.
+    ///
+    /// Not enforced here — the caller's `TileSource` is what keeps a route
+    /// off ground steeper than this. It is what [`WalkTuning3D::for_body`]
+    /// sizes `max_force` for: enough to haul the agent's own weight up a
+    /// slope this steep, and not so much it tips over going down one.
+    pub max_slope_deg: f64,
 }
 
 /// How much of the tipping limit an agent is allowed to use.
@@ -102,21 +109,33 @@ impl WalkTuning3D {
     /// the lower one if the shape leaves no room — a tall agent on a
     /// grippy floor has no feasible force, and being unable to walk is a
     /// worse failure than leaning.
+    ///
+    /// # On a slope
+    ///
+    /// Both bounds are taken at [`WalkTuning3D::max_slope_deg`], because a
+    /// hill narrows the window from both sides. Going up, the agent lifts
+    /// its own weight as well as beating friction, `m*g*(mu*cos + sin)`;
+    /// going down, gravity already pitches it forward and the walk force
+    /// adds to that, so the tipping limit falls to
+    /// `m*g*(cos * half_width/half_height - sin)`. On level ground these
+    /// are the two bounds above.
     pub fn for_body(mass_kg: f64, half_extents: [f64; 3], floor_friction: f64) -> Self {
+        let base = Self::default();
         let weight = mass_kg * crate::physics3d::GRAVITY.z.abs();
         // The narrower horizontal axis is the one it tips over.
         let half_width = half_extents[0].abs().min(half_extents[1].abs()).max(1e-6);
         let half_height = half_extents[2].abs().max(1e-6);
+        let (sin, cos) = base.max_slope_deg.to_radians().sin_cos();
 
-        let tip_limit = weight * (half_width / half_height) * TIP_MARGIN;
-        let to_move = weight * floor_friction.max(0.0);
+        let tip_limit = weight * (cos * half_width / half_height - sin) * TIP_MARGIN;
+        let to_move = weight * (floor_friction.max(0.0) * cos + sin);
 
         Self {
             // `max` rather than `min`: if the shape cannot support enough
             // force to move, an agent that leans is still better than one
             // that is glued down.
             max_force: tip_limit.max(to_move * 1.05),
-            ..Self::default()
+            ..base
         }
     }
 }
@@ -137,6 +156,7 @@ impl Default for WalkTuning3D {
             brake_radius: 1.5,
             goal_radius: 0.30,
             ground_tolerance: 1.2,
+            max_slope_deg: 12.0,
         }
     }
 }
@@ -225,9 +245,44 @@ pub fn steering_force_avoiding(
     obstacles: &[Obstacle],
     avoid: AvoidTuning,
 ) -> DVec3 {
-    // Flatten first: the floor holds the agent up, so a walk force never
-    // has a vertical component. Without this an agent whose target is
-    // below it tries to fly down to it.
+    steering_force_on(pos, velocity, target, mass, is_final, tuning, obstacles, avoid, DVec3::Z)
+}
+
+/// [`steering_force_avoiding`], for an agent standing on ground whose up
+/// is `ground_n`.
+///
+/// Level ground (`ground_n` = +Z) gives exactly the horizontal force the
+/// other two return. On a slope three things change, and each one is the
+/// ground holding the agent up at an angle:
+///
+/// * **The push runs along the ground.** A horizontal push on a hillside
+///   partly shoves the agent into the slope, where the contact cancels
+///   it, or lifts it off. The desired velocity is laid along the ground
+///   with its horizontal part unchanged — the route is planned across the
+///   ground, and that is the speed it was planned at.
+/// * **Only the along-ground part of the velocity is an error.** The
+///   agent's climb rate is the ground's doing, not the controller's.
+/// * **Gravity's pull down the slope is cancelled up front.** A
+///   proportional controller only pushes back once it has fallen behind,
+///   so it would crawl uphill and run away downhill by `g*sin/k` — 0.2 m/s
+///   on a 10° slope at the default gain. Unlike friction, this term is
+///   known exactly from the ground alone, so it is fed forward rather than
+///   left to the error.
+#[allow(clippy::too_many_arguments)]
+pub fn steering_force_on(
+    pos: DVec3,
+    velocity: DVec3,
+    target: DVec3,
+    mass: f64,
+    is_final: bool,
+    tuning: WalkTuning3D,
+    obstacles: &[Obstacle],
+    avoid: AvoidTuning,
+    ground_n: DVec3,
+) -> DVec3 {
+    // Flatten first: routes are planned across the ground, so heading and
+    // distance are planar, and an agent whose target is below it must not
+    // try to fly down to it. The ground puts the height back below.
     let to_target = DVec3::new(target.x - pos.x, target.y - pos.y, 0.0);
     let distance = to_target.length();
 
@@ -271,18 +326,34 @@ pub fn steering_force_avoiding(
         }
     }
 
-    let desired = heading * desired_speed(distance, is_final, tuning);
-    let planar_velocity = DVec3::new(velocity.x, velocity.y, 0.0);
+    let n = ground_n.try_normalize().filter(|n| n.z > 1e-6).unwrap_or(DVec3::Z);
+    let desired = along_ground(heading * desired_speed(distance, is_final, tuning), n);
+    let along_velocity = velocity - n * n.dot(velocity);
 
     // F = m*a, with a = k * (v_wanted - v_actual). Scaling by mass is
     // what makes `responsiveness` mean the same thing for a 10 kg agent
     // and a 100 kg one.
-    let force = (desired - planar_velocity) * tuning.responsiveness * mass;
+    let mut force = (desired - along_velocity) * tuning.responsiveness * mass;
+
+    // Hold the agent against the slope's pull. Zero on level ground,
+    // where gravity is all normal to the ground.
+    let g = crate::physics3d::GRAVITY;
+    force -= (g - n * n.dot(g)) * mass;
 
     // Clamp the *vector*, never per-axis: clamping each axis separately
     // lets a diagonal push exceed a cardinal one by root two, which is
     // the same bug `walk.rs` normalises away for its input directions.
     clamp_length(force, tuning.max_force)
+}
+
+/// A horizontal velocity, tilted onto ground whose up is `n` so that
+/// moving along it neither digs in nor lifts off. The horizontal part is
+/// kept exactly.
+pub fn along_ground(v: DVec3, n: DVec3) -> DVec3 {
+    if n.z <= 1e-6 {
+        return DVec3::new(v.x, v.y, 0.0);
+    }
+    DVec3::new(v.x, v.y, -(n.x * v.x + n.y * v.y) / n.z)
 }
 
 /// Shorten `v` to at most `max`, leaving its direction alone.
@@ -503,5 +574,71 @@ mod tests {
             (heavy.length() / light.length() - 10.0).abs() < 1e-9,
             "force should scale linearly with mass",
         );
+    }
+
+    /// Up a 10 degree slope, as the ground's unit normal.
+    fn slope_n() -> DVec3 {
+        DVec3::new(-10f64.to_radians().tan(), 0.0, 1.0).normalize()
+    }
+
+    fn on(n: DVec3, target: DVec3, velocity: DVec3) -> DVec3 {
+        let t = WalkTuning3D { max_force: f64::MAX, ..tuning() };
+        steering_force_on(DVec3::ZERO, velocity, target, 80.0, false, t, &[], AvoidTuning::default(), n)
+    }
+
+    /// Level ground is the old answer exactly, not approximately: every
+    /// existing agent behaves as it did before slopes existed.
+    #[test]
+    fn level_ground_steers_exactly_as_before() {
+        let t = tuning();
+        for (target, vel) in [
+            (DVec3::new(10.0, 3.0, -2.0), DVec3::new(0.5, -0.2, 0.3)),
+            (DVec3::new(-4.0, 0.0, 5.0), DVec3::ZERO),
+        ] {
+            let old = steering_force(DVec3::ZERO, vel, target, 80.0, false, t);
+            let new = steering_force_on(DVec3::ZERO, vel, target, 80.0, false, t, &[], AvoidTuning::default(), DVec3::Z);
+            assert_eq!(old, new);
+        }
+    }
+
+    /// On a slope the push runs along the ground, never into or out of it.
+    #[test]
+    fn on_a_slope_the_force_runs_along_the_ground() {
+        let n = slope_n();
+        for target in [DVec3::new(10.0, 0.0, 0.0), DVec3::new(-10.0, 0.0, 0.0), DVec3::new(3.0, 8.0, 0.0)] {
+            for vel in [DVec3::ZERO, DVec3::new(1.0, 0.0, 0.18), DVec3::new(0.0, -2.0, 0.0)] {
+                let f = on(n, target, vel);
+                assert!(f.dot(n).abs() < 1e-9 * f.length().max(1.0), "{f:?} pushes into the ground");
+            }
+        }
+    }
+
+    /// An agent already at speed up a hill still pushes: it has to hold
+    /// its own weight against the slope. The same agent at speed on the
+    /// flat coasts.
+    #[test]
+    fn at_speed_uphill_the_agent_holds_itself_against_the_slope() {
+        let n = slope_n();
+        let t = tuning();
+        let cruising_up = along_ground(DVec3::new(t.speed, 0.0, 0.0), n);
+        let f = on(n, DVec3::new(50.0, 0.0, 0.0), cruising_up);
+        let pull = 80.0 * 9.81 * 10f64.to_radians().sin();
+        assert!((f.length() - pull).abs() < 1e-6, "pushing {:.1} N against a {pull:.1} N pull", f.length());
+        assert!(f.x > 0.0 && f.z > 0.0, "should push up the hill, got {f:?}");
+        let flat = on(DVec3::Z, DVec3::new(50.0, 0.0, 0.0), DVec3::new(t.speed, 0.0, 0.0));
+        assert!(flat.length() < 1e-9);
+    }
+
+    /// The force window is sized for the steepest slope expected: enough
+    /// to haul the agent up it, not so much it tips going down.
+    #[test]
+    fn for_body_can_climb_its_max_slope() {
+        let (m, mu) = (80.0, 0.7);
+        let t = WalkTuning3D::for_body(m, [0.5, 0.5, 0.35], mu);
+        let (sin, cos) = t.max_slope_deg.to_radians().sin_cos();
+        let needed = m * 9.81 * (mu * cos + sin);
+        let tip = m * 9.81 * (cos * 0.5 / 0.35 - sin);
+        assert!(t.max_force > needed, "{} N cannot climb, needs {needed:.0}", t.max_force);
+        assert!(t.max_force < tip, "{} N tips going downhill at {tip:.0}", t.max_force);
     }
 }

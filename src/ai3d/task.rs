@@ -64,7 +64,7 @@ use crate::terrain::Heightfield;
 use super::agent::{Agent3D, AgentState};
 use super::jobs::{Job, JobBoard};
 use super::nav::NavPlane;
-use super::steer::WalkTuning3D;
+use super::steer::{along_ground, WalkTuning3D};
 
 /// A handle to one crate in the caller's world.
 ///
@@ -1088,16 +1088,6 @@ pub fn drive_stacker<T: TileSource>(
         }
         other => other,
     }
-}
-
-/// A horizontal velocity, tilted onto the ground whose normal is `n` so
-/// that moving along it neither digs in nor lifts off. The horizontal part
-/// is kept exactly — that is what a manoeuvre measured and asked for.
-pub fn along_ground(v: DVec3, n: DVec3) -> DVec3 {
-    if n.z <= 1e-6 {
-        return DVec3::new(v.x, v.y, 0.0);
-    }
-    DVec3::new(v.x, v.y, -(n.x * v.x + n.y * v.y) / n.z)
 }
 
 #[allow(clippy::too_many_arguments)]
