@@ -59,8 +59,8 @@ pub use steer::{
     WalkTuning3D,
 };
 pub use task::{
-    drive_stacker, fork_height_for_layer, mast_base, CarryPose, CrateId, CrateInfo, Forks,
-    StackAction, StackState, StackTask, StackTuning, FORK_REACH, FORK_THICKNESS, GROUND_FOOTPRINT,
+    drive_stacker, grip_height_for_layer, mast_base, CarryPose, Clamp, CrateId, CrateInfo,
+    StackAction, StackState, StackTask, StackTuning, CLAMP_PAD, CLAMP_REACH, GROUND_FOOTPRINT,
 };
 
 /// Advance one agent by one tick, applying its walk force to `body`.

@@ -38,18 +38,36 @@
 //! it is an explicit, greppable act in the caller rather than a hidden
 //! side effect here.
 //!
-//! # Known gaps in the forklift cycle
+//! # The clamp
+//!
+//! The machine carries with a **side clamp**: two arms reaching forward
+//! from a carriage on the mast, which open wider than a crate, close on
+//! its two side faces at mid-height, and lift it. It used to be a
+//! forklift, and forks fit uneven ground badly — a tine has to get
+//! *under* the box, so its height is tied to the ground, and an uphill
+//! approach drives the tips into the hill. A clamp grips the box where
+//! the box is.
+//!
+//! One cycle: stop by the crate, square up with the arms open
+//! ([`StackState::Engaging`]), drive the arms either side of it
+//! ([`StackState::Inserting`]), close them ([`StackState::Gripping`]),
+//! lift a little, haul, stop short of the stack, raise, line the load up
+//! over it, lower it until it is resting on the stack
+//! ([`StackState::Placing`]), open ([`StackState::Releasing`]) and back
+//! straight out ([`StackState::Withdrawing`]).
+//!
+//! # Known gaps in the cycle
 //!
 //! The mast works: a crate is driven to, lifted, hauled and set down,
 //! and the worst single-tick movement of a crate fell from 3.63 m to
 //! 0.26 m when the teleporting pickup was replaced by it. One thing is
-//! still wrong, visible in `examples/crates3d`:
+//! still wrong:
 //!
 //! * **The agent barges its own pile.** Driving up to a tower means the
 //!   site tile cannot stay blocked during the final approach, and nothing
 //!   yet keeps the chassis off the stack it is placing onto — so the
 //!   tower gets nudged. The likely fix is to keep the ring blocked for
-//!   the *body* and let only the forks overhang, which means deriving the
+//!   the *body* and let only the arms overhang, which means deriving the
 //!   approach goal from the chassis footprint rather than from the load.
 
 use std::collections::HashMap;
@@ -58,7 +76,6 @@ use glam::{DVec2, DVec3, Quat};
 
 use crate::components::Transform3D;
 use crate::pathfind::TileSource;
-use crate::physics3d::solver::RESTITUTION_THRESHOLD;
 use crate::terrain::Heightfield;
 
 use super::agent::{Agent3D, AgentState};
@@ -116,51 +133,59 @@ pub enum StackState {
     Idle,
     /// Walking to a crate.
     Fetching,
-    /// Stopped at the crate, lowering the forks and turning square to it.
+    /// Stopped at the crate, bringing the clamp to its mid-height with
+    /// the arms open, and turning square to it.
     ///
     /// This is where the *stop* happens, and the stop is most of what
     /// makes a pickup read as a pickup rather than as a cut. The machine
-    /// is a standoff back from the crate here, tines clear of it — step 1
-    /// of the pickup, "line up but not touching".
+    /// is a standoff back from the crate here, arm tips clear of it —
+    /// step 1 of the pickup, "line up but not touching".
     Engaging,
-    /// Driving straight in, tines going under the crate.
+    /// Driving straight in, the open arms passing either side of the
+    /// crate.
     ///
     /// Step 2. The crate does not move: the machine does. This is a creep
     /// along the facing rather than a walk, because the walker stops
     /// within `goal_radius` of a goal on whichever side it approached
-    /// from, and fork insertion needs a tolerance an order of magnitude
-    /// tighter than that.
+    /// from, and putting a crate between two arms needs a tolerance an
+    /// order of magnitude tighter than that.
     Inserting,
-    /// Setting the load down on the stack, tines still under it.
+    /// Standing still, closing the arms on the crate's sides.
+    ///
+    /// The crate stays dynamic, resting where it lies, until the arms are
+    /// shut on it; only then is it cargo.
+    Gripping,
+    /// Setting the load down on the stack.
     ///
     /// Steps 6 and 7: the mast goes to the layer height plus a clearance,
-    /// then lowers onto the stack. The crate is released once the tines
-    /// are below it, so it is *placed* rather than dropped.
+    /// then lowers until the crate is resting on the stack — its bottom
+    /// face a hair above the measured top — and lets go there, so it is
+    /// *placed* rather than dropped.
     Placing,
+    /// Standing still, opening the arms off a crate just set down.
+    Releasing,
     /// Stopped short of the stack, creeping square onto the column.
     ///
     /// Step 5. The haul stops a standoff back — far enough that neither
-    /// the tines nor the load are over the pile — and this lines the
+    /// the arms nor the load are over the pile — and this lines the
     /// cargo up with the column before any of it is lifted. Raising while
     /// already on top of the stack is how a machine knocks it over.
     Lining,
-    /// Backing straight out until the tines are clear of what was just
+    /// Backing straight out until the arm tips are clear of what was just
     /// set down.
     ///
-    /// Step 8, and it is not cosmetic: turning away with the forks still
-    /// inside the stack sweeps them through it. The reverse is along the
-    /// facing for the same reason the insertion is.
+    /// Step 8, and it is not cosmetic: turning away with the arms still
+    /// either side of the stack sweeps them through it. The reverse is
+    /// along the facing for the same reason the insertion is.
     Withdrawing,
-    /// Forks under the crate, raising it to travel height.
+    /// Crate gripped, raising it a little off the ground to travel.
     Lifting,
     /// Walking to the stack with a crate.
     Hauling,
-    /// Stopped at the stack, raising the forks to the layer's height.
+    /// Stopped at the stack, raising the load above the layer's height.
     ///
-    /// There is deliberately no matching `Lowering`: a crate is released
-    /// a few centimetres above the layer below and *falls* the rest,
-    /// which gravity already animates. A symmetric descent would be the
-    /// mast travelling two metres while the agent stands watching it.
+    /// The descent onto the stack is [`StackState::Placing`]'s, once the
+    /// load is lined up over it.
     Raising,
     /// Waiting for the crate just released to come to rest.
     ///
@@ -205,7 +230,7 @@ pub enum StackAction {
     /// This is deliberately not routed through [`super::drive_agent`].
     /// That walks tiles and stops within `goal_radius`, which is 0.30 m
     /// and on whichever side it approached from — an order of magnitude
-    /// coarser than putting tines into a crate needs.
+    /// coarser than putting a crate between two arms needs.
     Creep { velocity: DVec3 },
     /// Nothing to do this tick: no spot with room has a loose crate to
     /// fill it. Not an error — ask again next tick; a crate may appear or
@@ -233,7 +258,8 @@ pub struct StackTuning {
     pub place_reach: f64,
     /// How far in front of the agent's centre the crate rides.
     pub carry_forward: f64,
-    /// How far **above the floor** the fork tops travel while hauling.
+    /// How far above the mast base the grip — the load's centre —
+    /// travels while hauling.
     ///
     /// A height in the world, not an offset from the agent. An offset
     /// makes the cargo's height depend on where the solver happens to
@@ -262,31 +288,34 @@ pub struct StackTuning {
     /// elsewhere in the cycle, not the mast. Reverted to the original
     /// rate.
     pub lift_rate: f64,
-    /// Height of the fork tops when parked, in metres above the floor.
-    ///
-    /// The tine's own thickness: parking here puts the tine *bottoms* on
-    /// the floor, so a crate lifted from rest rises by exactly the depth
-    /// of the fork that went under it — which is what a real forklift
-    /// does, and is 60 mm rather than the 2.05 m it used to jump.
-    pub fork_rest_height: f64,
+    /// Height of the grip when parked, above the mast base: a crate's
+    /// own mid-height, so parked arms are already at the height they
+    /// meet a crate on the ground at, and clear of the ground.
+    pub clamp_rest_height: f64,
+    /// Gap between the pads when closed on a crate: its width.
+    pub grip_width: f64,
+    /// Gap between the pads when open: the crate's width plus
+    /// [`ARM_CLEARANCE`] each side, so the arms pass either side of it
+    /// with room for the few centimetres the lateral correction leaves.
+    pub open_width: f64,
+    /// How fast the arms open and close, in metres of gap per second.
+    pub clamp_rate: f64,
     /// How long one mast move may take before the crate is given up on.
     ///
     /// Three times the longest legitimate move, so a mast merely slowed
     /// is not mistaken for one that has hung. It exists to catch a NaN
     /// target or a zero rate, not to police pace.
     pub lift_timeout: f32,
-    /// Height above the layer below from which a crate is released.
+    /// How far above the measured top of what is below a crate's bottom
+    /// face is when the clamp lets go.
     ///
-    /// Bounded above by bouncing, not by taste. A crate released downward
-    /// at [`RELEASE_SPEED`] from height `h` arrives at
-    /// `sqrt(v0² + 2gh)` — energies add, speeds do not — and past
-    /// [`RESTITUTION_THRESHOLD`] the solver applies restitution, so the
-    /// crate bounces off the stack instead of settling on it. That caps
-    /// the drop at `(thr² - v0²) / 2g` = 46 mm; this takes seven tenths
-    /// of it, 33 mm, landing at 0.85 m/s. It is still six times
-    /// the solver's own penetration slop, so a crate is never released already
-    /// overlapping what it lands on.
-    pub drop_clearance: f64,
+    /// A hair: the clamp lowers the load until it is resting on the stack
+    /// and only then opens, so the crate is *set down*, not dropped. Not
+    /// zero, because a crate released overlapping what it lands on gets
+    /// shoved out by the solver; half its penetration slop, so the fall
+    /// is a couple of millimetres and far under
+    /// [`crate::physics3d::solver::RESTITUTION_THRESHOLD`].
+    pub set_down_gap: f64,
     /// How far off the column a crate may settle and still count.
     pub settle_xy_tolerance: f64,
     /// How far off nominal height a settled layer may be.
@@ -298,18 +327,18 @@ pub struct StackTuning {
     /// How long an abandoned crate is ignored for.
     pub blacklist_time: f32,
     /// How far back from a crate's centre the machine lines up before
-    /// driving its tines in.
+    /// driving its arms in either side of it.
     ///
-    /// Far enough that the tines are clear of the crate at the moment the
-    /// machine squares up — otherwise "line up" and "already inside it"
-    /// are the same position, and turning to face the crate sweeps the
-    /// forks through it.
-    pub fork_standoff: f64,
+    /// Far enough that the arm tips are clear of the crate at the moment
+    /// the machine squares up — otherwise "line up" and "already inside
+    /// it" are the same position, and turning to face the crate sweeps the
+    /// arms through it.
+    pub clamp_standoff: f64,
     /// How fast the machine manoeuvres at close quarters, m/s.
     ///
     /// This is the *positioning* speed: shuffling onto the standoff,
     /// and backing out once the load is down. Neither is delicate —
-    /// nothing is between the tines and the crate during either — so
+    /// nothing is between the arms and the crate during either — so
     /// it is brisk. Only the insertion itself is slow; see
     /// [`StackTuning::insert_speed`].
     ///
@@ -323,10 +352,10 @@ pub struct StackTuning {
     /// tolerance is centimetres and the thing being approached falls over
     /// if it is nudged.
     pub creep_speed: f64,
-    /// How fast the tines go into a crate, m/s.
+    /// How fast the arms go in either side of a crate, m/s.
     ///
-    /// The one genuinely delicate move in the cycle: the tines are
-    /// passing under a loose box that will skid if it is nudged, and
+    /// The one genuinely delicate move in the cycle: the arms are
+    /// passing a loose box that will skid if it is nudged, and
     /// the machine stops on a `creep_tolerance` of two centimetres.
     /// Everything else the machine does at close quarters runs at
     /// [`StackTuning::creep_speed`], which is several times this.
@@ -337,7 +366,7 @@ pub struct StackTuning {
     /// faster insert was not the free win it looked like. Reverted to
     /// the original.
     pub insert_speed: f64,
-    /// How close, along the fork axis, counts as arrived when creeping.
+    /// How close, along the facing, counts as arrived when creeping.
     ///
     /// An order of magnitude tighter than the walker's `goal_radius`,
     /// which is why creeping exists at all.
@@ -350,17 +379,13 @@ pub struct StackTuning {
     /// The load clears the layer below on the way in and is then set down
     /// on it, rather than being slid across its top face.
     pub place_clearance: f64,
-    /// How far the mast drops below the placed crate before the machine
-    /// backs out, so the tines come out from under it rather than
-    /// dragging it.
-    pub tine_drop: f64,
     /// How far back from the stack column a **loaded** machine stops
     /// after the haul, before raising.
     ///
-    /// Not `fork_standoff`. That is sized for an empty machine — the
-    /// tine tips, a metre out, clear of a crate on the floor. A loaded
-    /// machine reaches further than its tines: the load's far face is
-    /// at `carry_forward + crate_half`, over half a metre past the tips.
+    /// Not `clamp_standoff`. That is sized for an empty machine — the
+    /// arm tips, a metre out, clear of a crate on the ground. A loaded
+    /// machine is sized by its load instead: the load's far face is at
+    /// `carry_forward + crate_half`.
     /// Stopping at the empty standoff put the load's face 5 cm from the
     /// stacked crate, and the walker stops within `goal_radius` of its
     /// goal on either side — so it could arrive a quarter of a metre
@@ -374,44 +399,49 @@ pub struct StackTuning {
     pub haul_standoff: f64,
 }
 
-/// How thick the fork tines are, in metres.
+/// How thick each clamp pad is, in metres — the part that presses on the
+/// crate's side face.
 ///
-/// Shared with the caller's mesh: the tines have to be drawn this thick
-/// or the crate visibly floats above them. It is also
-/// [`StackTuning::fork_rest_height`], because parking the mast at exactly
-/// the tine thickness puts the tine bottoms on the floor.
-pub const FORK_THICKNESS: f64 = 0.06;
+/// Shared with the caller's mesh: a pad drawn thinner than this leaves a
+/// visible gap between the arm and the crate it is holding.
+pub const CLAMP_PAD: f64 = 0.06;
 
-/// How far the tines reach out in front of the chassis, in metres.
+/// How far the arms reach out in front of the chassis, in metres.
 ///
-/// Shared with the caller's mesh for the same reason [`FORK_THICKNESS`]
-/// is: a mesh that disagrees draws tines that stop halfway under the
-/// load, or that stick out past it.
+/// Shared with the caller's mesh for the same reason [`CLAMP_PAD`] is: a
+/// mesh that disagrees draws arms that stop short of the load, or that
+/// stick out past it.
 ///
-/// **This must be at least as deep as the cargo.** A fork shorter than
-/// the box it is under carries it on the tips, which is wrong to look at
-/// and is how a real machine drops its load. The cargo rides back
-/// against the mast — see `carry_gap` — so the tines have to span from
-/// the chassis face to the crate's far face, which is exactly the
-/// crate's own depth.
+/// **This must reach past the cargo's centre.** The cargo rides back
+/// against the carriage — see `carry_gap` — and pads that close short of
+/// its centre hold it by one end, which is wrong to look at and how a
+/// real clamp drops its load. Reaching the crate's far face, a whole
+/// crate's depth, grips it along its full side.
 ///
 /// One metre suits the 1 m crates this engine's examples use. A game
-/// with deeper pallets wants a longer fork, and the assertion in
+/// with longer loads wants longer arms, and the assertion in
 /// [`StackTuning::for_agent_and_crate`] says so rather than letting the
 /// mismatch show up as a visual bug.
-pub const FORK_REACH: f64 = 1.0;
+pub const CLAMP_REACH: f64 = 1.0;
 
-/// Daylight left between the tine tips and a crate when the machine
+/// Daylight left between the arm tips and a crate when the machine
 /// squares up to it, in metres.
 ///
 /// Small, but not zero: at exactly zero the tips are touching the crate
 /// at the moment the machine turns to face it, and a turn pivots the
 /// tips through an arc that clips the box. Ten centimetres is well past
 /// the arc a `creep_tolerance` misalignment can produce.
-pub const FORK_CLEARANCE: f64 = 0.10;
+pub const APPROACH_CLEARANCE: f64 = 0.10;
 
-/// How far behind the fork standoff `Idle`'s fetch goal ends, in metres.
+/// How far each open pad stands off a crate's side face, in metres.
 ///
+/// The arms pass either side of the crate on the way in, and the lateral
+/// correction only holds the machine to `creep_tolerance` of the crate's
+/// centreline while it is still turning square — so a pad that opened to
+/// just the crate's width would catch a corner. Ten centimetres a side is
+/// five times that tolerance.
+pub const ARM_CLEARANCE: f64 = 0.10;
+
 /// Continuous lateral-correction gain and speed bounds, shared by
 /// `Inserting` and `Lining` — both drive a load toward a target column
 /// while only closing one axis explicitly, and both need the same
@@ -421,69 +451,86 @@ const LATERAL_K: f64 = 2.0; // 1/s
 const LATERAL_MIN: f64 = 0.15; // m/s — below what friction cancels, the machine does not move at all
 const LATERAL_MAX: f64 = 0.30; // m/s
 
-/// The mast: where the forks are, and where they are going.
+/// The clamp: how high it grips, how wide its arms are, and where both
+/// are going.
 ///
 /// Separate from [`StackTuning`] because these change every tick and the
 /// tuning does not, and separate from [`StackState`] because the mast
 /// keeps travelling across several states rather than restarting at each
 /// transition.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Forks {
-    /// Height of the tine *top* faces above the mast base — the ground
-    /// directly under the machine — in metres.
+pub struct Clamp {
+    /// Height of the grip — the middle of the pads, where a held crate's
+    /// centre is — above the mast base (the ground directly under the
+    /// machine), in metres.
     ///
-    /// That is the surface a crate rests on, so a carried crate's centre
-    /// sits at `mast_base + height + carry.offset.z` (see [`mast_base`]).
+    /// A carried crate's centre sits at `mast_base + height +
+    /// carry.offset.z` (see [`mast_base`]), and `offset.z` is only the
+    /// few millimetres the grip closed off-centre.
     pub height: f64,
-    /// Where the mast is driving to. Nothing writes [`Forks::height`]
+    /// Where the mast is driving to. Nothing writes [`Clamp::height`]
     /// directly; it slews toward this at [`StackTuning::lift_rate`].
     pub target: f64,
+    /// Gap between the two pads, in metres.
+    pub width: f64,
+    /// Where the arms are driving to, at [`StackTuning::clamp_rate`].
+    pub width_target: f64,
 }
 
-impl Forks {
-    /// Advance the mast one tick. Returns whether it has arrived.
+impl Clamp {
+    /// Advance the mast and the arms one tick. Returns whether both have
+    /// arrived.
     ///
     /// Rate-limited rather than eased. An ease looks smoother on a graph
     /// and is wrong here: the point of the mast is a *bounded* per-tick
     /// displacement, and an ease's peak rate is higher than its average,
     /// so the number a test can assert against stops being `lift_rate`.
-    pub fn step(&mut self, rate: f64, dt: f32) -> bool {
-        let delta = self.target - self.height;
-        // A NaN target would make `delta.signum()` NaN and poison the
-        // mast forever, so it is treated as "already arrived" and the
-        // lift timeout catches the stall.
-        if !delta.is_finite() {
-            return true;
-        }
-        let step = (rate * dt as f64).abs();
-        if delta.abs() <= step {
-            self.height = self.target;
-            return true;
-        }
-        self.height += step * delta.signum();
-        false
+    pub fn step(&mut self, tuning: &StackTuning, dt: f32) -> bool {
+        let up = slew(&mut self.height, self.target, tuning.lift_rate, dt);
+        let arms = slew(&mut self.width, self.width_target, tuning.clamp_rate, dt);
+        up && arms
     }
 
-    /// Whether the mast is where it was asked to be.
+    /// Whether the mast and arms are where they were asked to be.
     pub fn settled(&self) -> bool {
-        !(self.target - self.height).is_finite() || (self.target - self.height).abs() <= 1e-9
+        let at = |v: f64, t: f64| !(t - v).is_finite() || (t - v).abs() <= 1e-9;
+        at(self.height, self.target) && at(self.width, self.width_target)
     }
 }
 
-/// The mast height that puts a crate's centre at layer `layer`'s drop
-/// height — the tine top, which is the crate's bottom face — for a machine
-/// standing on the same level as the stack's base.
+/// Move `value` toward `target` by at most `rate * dt`. Returns whether it
+/// got there.
+///
+/// A NaN target would make `delta.signum()` NaN and poison the value
+/// forever, so it is treated as "already arrived" and the caller's
+/// timeout catches the stall.
+fn slew(value: &mut f64, target: f64, rate: f64, dt: f32) -> bool {
+    let delta = target - *value;
+    if !delta.is_finite() {
+        return true;
+    }
+    let step = (rate * dt as f64).abs();
+    if delta.abs() <= step {
+        *value = target;
+        return true;
+    }
+    *value += step * delta.signum();
+    false
+}
+
+/// The grip height that puts a crate's centre at layer `layer`'s set-down
+/// height, for a machine standing on the same level as the stack's base.
 ///
 /// No longer used by the task's placement (kept: re-exported and tested).
-pub fn fork_height_for_layer(layer: u32, crate_half_z: f64, tuning: StackTuning) -> f64 {
-    drop_height_for_layer(0.0, layer, crate_half_z, tuning) - crate_half_z.abs()
+pub fn grip_height_for_layer(layer: u32, crate_half_z: f64, tuning: StackTuning) -> f64 {
+    drop_height_for_layer(0.0, layer, crate_half_z, tuning)
 }
 
 /// Where the mast stands: the height of the ground directly under the
 /// machine's centre.
 ///
-/// Every fork height is measured from here, so the forks — and the load on
-/// them — ride up and down hills with the machine. It is the *ground* under
+/// Every grip height is measured from here, so the clamp — and the load in
+/// it — ride up and down hills with the machine. It is the *ground* under
 /// the machine and not the machine's own z for the reason [`carried_pose`]
 /// gives: the body is shoved about by its contacts, and the load must not
 /// be.
@@ -512,10 +559,11 @@ fn tipped(agent_transform: &Transform3D, ground: &Heightfield, tuning: StackTuni
 
 /// How fast a crate is pushed down as it is released.
 ///
-/// Not zero: a crate let go at rest drifts, and a drifting crate is one
-/// the agent can walk back into before it lands. Small enough that the
-/// landing still stays under [`RESTITUTION_THRESHOLD`] — see
-/// [`StackTuning::drop_clearance`], which is derived from this.
+/// Only for an emergency release — tipped over, timed out, wedged — where
+/// the crate is let go wherever it is, possibly in mid-air. Not zero: a
+/// crate let go at rest drifts, and a drifting crate is one the agent can
+/// walk back into before it lands. A normal set-down releases a resting
+/// crate at zero speed instead; see [`StackTuning::set_down_gap`].
 pub const RELEASE_SPEED: f64 = 0.3;
 
 impl StackTuning {
@@ -523,9 +571,9 @@ impl StackTuning {
     ///
     /// Almost nothing here is a free choice. `carry_up` has to clear the
     /// finished stack or the agent mows down its own tower with its
-    /// cargo; `drop_clearance` has to stay under the bounce threshold;
-    /// the settle tolerances have to admit the overlap the solver
-    /// deliberately leaves.
+    /// cargo; the open arms have to clear the crate they pass; the settle
+    /// tolerances have to admit the overlap the solver deliberately
+    /// leaves.
     pub fn for_agent_and_crate(
         agent_half: [f64; 3],
         crate_half: [f64; 3],
@@ -536,7 +584,7 @@ impl StackTuning {
         let crate_height = crate_half[2].abs() * 2.0;
 
         // Far enough forward that the agent and its cargo never touch,
-        // **and that the tines between them have somewhere to be**.
+        // **and that the carriage between them has somewhere to be**.
         //
         // The minimum is the two half-extents, which puts the faces
         // exactly flush — and flush is not enough. `obb_contact_manifold`
@@ -545,31 +593,22 @@ impl StackTuning {
         // the solver would resolve a contact between the agent and the
         // thing it is holding every tick.
         //
-        // But a gap sized only to dodge that tolerance leaves no room for
-        // the forks. The tines are drawn reaching from the chassis to
-        // under the load, so the space between the two faces *is* the
-        // tine length: at the old 5 cm the mesh had nowhere to go and was
-        // drawn straight through the crate, 0.8 m of tine inside a box it
-        // was supposed to be carrying.
+        // The load rides hard **against the carriage**, with only the
+        // solver clearance between them, and the arms run the full depth
+        // of the box along its sides. The arm *length* is what has to
+        // fit the crate, and that is `CLAMP_REACH`, checked against the
+        // cargo below.
         //
-        // So the load rides hard **against the mast**, with only the
-        // solver clearance between them, and the tines run the full
-        // depth of the box underneath it. Carrying it out on the tips
-        // instead — which a `FORK_REACH` gap did — leaves half the
-        // crate hanging off the end of the forks, which is both wrong
-        // to look at and how a real machine drops its load.
-        //
-        // The tine *length* is what has to fit the crate, and that is
-        // `FORK_REACH`, checked against the cargo below.
         // Sized for the chassis **corner**, not its face.
         //
         // The machine is a box and its yaw comes from contacts, so it
         // is never exactly square: at 15 degrees off, a 0.5 m
         // half-width chassis reaches 0.61 m along the drive axis
         // rather than 0.50 m. A gap sized to the face lets the corner
-        // strike the crate first — measured, the machine pushed the
-        // box across the floor instead of getting under it, with the
-        // insertion stalled 4 cm short of its own tolerance.
+        // strike the crate first — measured (on the forklift this was, which drove in
+        // the same way), the machine pushed the box across the floor
+        // instead of getting it into place, with the insertion stalled
+        // 4 cm short of its own tolerance.
         //
         // `sqrt(2) - 1` is the worst case: the extra reach of a
         // square rotated 45 degrees. Paying it always is cheaper than
@@ -584,25 +623,22 @@ impl StackTuning {
         // straight through the layers already placed on the way to
         // putting it on top.
         //
-        // This is now a height above the **floor**, which is what the
-        // mast tracks, rather than an offset from the agent's centre.
+        // This is a height above the **mast base**, which is what the
+        // clamp tracks, rather than an offset from the agent's centre,
+        // and it is the grip — the load's centre — so the load's bottom
+        // face clears the stack by `carry_gap`.
         // Losing the `- agent_half` term is not a tweak: an offset from a
         // body the solver is free to shove up and down makes the cargo
         // height depend on contact noise, so a crate two metres overhead
         // twitches every time a wheel rides over something.
         let stack_top = (max_layers.saturating_sub(1)) as f64 * crate_height;
-        let carry_up = stack_top + carry_gap;
-
-        // The drop cap, derived rather than picked. A crate released
-        // downward at `RELEASE_SPEED` from height `h` arrives at
-        // `sqrt(v0² + 2gh)` — energies add, not speeds — so the height
-        // that keeps the landing under the bounce threshold is
-        // `(thr² - v0²) / 2g`. Seven tenths of it leaves margin.
-        let g = crate::physics3d::GRAVITY.z.abs();
-        let bounce_cap = (RESTITUTION_THRESHOLD * RESTITUTION_THRESHOLD
-            - RELEASE_SPEED * RELEASE_SPEED)
-            / (2.0 * g);
-        let drop_clearance = bounce_cap * 0.7;
+        let carry_up = stack_top + carry_gap + crate_half[2].abs();
+        let crate_width = crate_half[1].abs() * 2.0;
+        assert!(
+            CLAMP_REACH >= crate_half[0].abs() * 2.0,
+            "arms of {CLAMP_REACH} m cannot grip a {} m deep crate along its side",
+            crate_half[0].abs() * 2.0,
+        );
 
         Self {
             max_layers,
@@ -626,7 +662,7 @@ impl StackTuning {
             place_reach: tile_size_m * 1.5 + walk.goal_radius + crate_half[0].abs(),
             carry_forward,
             carry_up,
-            drop_clearance,
+            set_down_gap: crate::physics3d::solver::PENETRATION_SLOP * 0.5,
             // These say "is this still a tower", not "is it perfect".
             //
             // A box stays up while its centre of mass is over what holds
@@ -658,42 +694,36 @@ impl StackTuning {
             // Longer than the walker's own stall timeout, so a crate
             // abandoned for stalling is not immediately re-picked.
             blacklist_time: super::STALL_TIMEOUT * 3.0,
-            // Far enough back that the **tine tips** are outside the
+            // Far enough back that the **arm tips** are outside the
             // crate, not just the chassis.
             //
-            // The tips sit `FORK_REACH` ahead of the machine's centre
+            // The tips sit `CLAMP_REACH` ahead of the machine's front
             // face, so the standoff has to clear the crate's near face by
             // that much again — otherwise the machine squares up with a
-            // metre of fork already inside the box and sweeps it round as
-            // it turns. Driving `fork_standoff - carry_forward` forward
-            // from here is exactly the insertion.
-            fork_standoff: agent_half[0].abs()
-                + FORK_REACH
+            // metre of arm already alongside the box and sweeps it round
+            // as it turns. Driving `clamp_standoff - carry_forward`
+            // forward from here is exactly the insertion.
+            clamp_standoff: agent_half[0].abs()
+                + CLAMP_REACH
                 + crate_half[0].abs()
-                + FORK_CLEARANCE,
+                + APPROACH_CLEARANCE,
             // A third of walking pace. Jockeying, not driving — but a
             // machine that takes five seconds to back out of a stack
             // spends most of a scene reversing.
             creep_speed: 3.0,
             insert_speed: 0.45,
-            // 2 cm along the fork axis. An order of magnitude tighter
+            // 2 cm along the facing. An order of magnitude tighter
             // than the walker's 0.30 m `goal_radius`, which is the whole
             // reason the creep is not a walk.
             creep_tolerance: 0.02,
             // Generous: a creep is short but slow, and this exists to
             // catch a machine wedged against something, not to police
-            // pace. `fork_standoff` at `creep_speed` plus a wide margin.
+            // pace. `clamp_standoff` at `creep_speed` plus a wide margin.
             creep_timeout: 8.0,
             // Clear the layer below on the way in rather than sliding the
             // load across its top face.
             place_clearance: crate_half[2].abs() * 0.5,
-            // Enough that the tines are below the crate's bottom face
-            // before the machine reverses, so they come out from under it
-            // instead of dragging it back off the stack. Twice the tine
-            // thickness, which is comfortably clear of the solver's
-            // penetration slop.
-            tine_drop: FORK_THICKNESS * 2.0,
-            // The load's far face, not the tine tips, is what has to
+            // The load's far face, not the arm tips, is what has to
             // clear the stack — and it is `carry_forward + crate_half`
             // from the machine's centre. Then the stacked crate's own
             // half-width, the same daylight the empty standoff keeps,
@@ -702,15 +732,21 @@ impl StackTuning {
             haul_standoff: carry_forward
                 + crate_half[0].abs()
                 + crate_half[0].abs()
-                + FORK_CLEARANCE
+                + APPROACH_CLEARANCE
                 + walk.goal_radius,
             // One crate height per second. See the field docs.
             lift_rate: crate_height,
-            // The tine thickness, so the tines rest *on* the floor.
-            fork_rest_height: FORK_THICKNESS,
+            // Mid-crate: already the height a crate on the ground is
+            // gripped at, and the arms clear of the ground under them.
+            clamp_rest_height: crate_half[2].abs(),
+            grip_width: crate_width,
+            open_width: crate_width + ARM_CLEARANCE * 2.0,
+            // Open or shut in a quarter of a second: quick enough not to
+            // stand out in the cycle, slow enough to be seen closing.
+            clamp_rate: ARM_CLEARANCE * 2.0 / 0.25,
             // Three times the longest move the machine ever makes, which
-            // is floor to the top layer.
-            lift_timeout: ((stack_top + carry_gap) / crate_height * 3.0) as f32,
+            // is from resting on the ground to over the top layer.
+            lift_timeout: ((stack_top + carry_gap + crate_half[2].abs()) / crate_height * 3.0) as f32,
         }
     }
 }
@@ -727,7 +763,7 @@ pub struct Carry {
     pub half_extents: [f64; 3],
     /// The crate's position relative to the machine, in the facing frame
     /// at the moment of pickup: `x` forward, `y` left, `z` the crate's
-    /// centre above the tine top. Fixed for the life of the carry, so the
+    /// centre above the grip (a few mm at most). Fixed for the life of the carry, so the
     /// crate cannot lag or slide relative to the machine — it can only
     /// move exactly as the machine moves.
     pub offset: DVec3,
@@ -743,7 +779,7 @@ impl Carry {
     /// land square on the box below.
     ///
     /// At pickup the machine squares up to the crate's **nearest** face
-    /// (see [`fork_approach_pose`]), so `rot_offset` is typically close to
+    /// (see [`approach_pose`]), so `rot_offset` is typically close to
     /// a multiple of a right angle — the raw offset is usually ~±90° and
     /// carries no useful aiming information. Because the footprint is
     /// square, only the offset's remainder modulo a right angle matters:
@@ -779,8 +815,8 @@ pub struct StackTask {
     settle_clock: f32,
     /// The direction the cargo is held in, slewed rather than snapped.
     facing: DVec3,
-    /// The mast. Public because the caller draws the forks.
-    pub forks: Forks,
+    /// The mast and arms. Public because the caller draws them.
+    pub clamp: Clamp,
     /// Seconds spent on the current mast move.
     ///
     /// Its own clock rather than sharing `settle_clock`: a lift and a
@@ -840,10 +876,12 @@ impl StackTask {
             blacklist: HashMap::new(),
             settle_clock: 0.0,
             facing: DVec3::X,
-            // Parked, which means the tine bottoms are on the floor.
-            forks: Forks {
-                height: tuning.fork_rest_height,
-                target: tuning.fork_rest_height,
+            // Parked: mid-crate height, arms open.
+            clamp: Clamp {
+                height: tuning.clamp_rest_height,
+                target: tuning.clamp_rest_height,
+                width: tuning.open_width,
+                width_target: tuning.open_width,
             },
             lift_clock: 0.0,
             final_approach: false,
@@ -881,7 +919,7 @@ impl StackTask {
         let carry = self.carry?;
         Some((
             carry.id,
-            carried_pose(agent_pos, self.facing, self.forks, carry, mast_base(ground, agent_pos)),
+            carried_pose(agent_pos, self.facing, self.clamp, carry, mast_base(ground, agent_pos)),
         ))
     }
 
@@ -905,10 +943,12 @@ impl StackTask {
             self.state,
             StackState::Engaging
                 | StackState::Inserting
+                | StackState::Gripping
                 | StackState::Lifting
                 | StackState::Raising
                 | StackState::Lining
                 | StackState::Placing
+                | StackState::Releasing
                 | StackState::Withdrawing
         )
     }
@@ -917,6 +957,12 @@ impl StackTask {
     pub fn restart(&mut self) {
         let tuning = self.tuning;
         *self = Self::new(tuning);
+    }
+
+    /// Send the clamp back to rest: mid-crate height, arms open.
+    fn park_clamp(&mut self) {
+        self.clamp.target = self.tuning.clamp_rest_height;
+        self.clamp.width_target = self.tuning.open_width;
     }
 
     fn blacklisted(&self, id: CrateId) -> bool {
@@ -947,12 +993,11 @@ impl StackTask {
         self.state = StackState::Idle;
         agent.stop();
         // A failed engage (crate vanished, plan failed, blacklisted mid-
-        // approach) can leave the mast partway to the crate's height —
-        // possibly under the floor, since `Fetching` now targets the
-        // crate's own bottom face. Parking it here means the next attempt,
-        // on a different crate, starts from a known height instead of
-        // wherever this one left off.
-        self.forks.target = self.tuning.fork_rest_height;
+        // approach) can leave the mast partway to the crate's height with
+        // the arms half shut. Parking it here means the next attempt, on
+        // a different crate, starts from a known height with the arms
+        // open, instead of wherever this one left off.
+        self.park_clamp();
     }
 }
 
@@ -986,7 +1031,7 @@ impl StackTask {
 /// load square before the release, not because the release itself
 /// corrects it. See [`Carry::square_yaw`] and where it is used to twist
 /// the approach heading during `Lining`.
-pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry, mast_base: f64) -> CarryPose {
+pub fn carried_pose(agent_pos: DVec3, facing: DVec3, clamp: Clamp, carry: Carry, mast_base: f64) -> CarryPose {
     let f = if facing.length_squared() > 1e-12 {
         DVec3::new(facing.x, facing.y, 0.0).normalize_or_zero()
     } else {
@@ -996,24 +1041,24 @@ pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry,
     let pos = agent_pos + f * carry.offset.x + left * carry.offset.y;
     let yaw = f.y.atan2(f.x);
     CarryPose {
-        pos: DVec3::new(pos.x, pos.y, mast_base + forks.height + carry.offset.z),
+        pos: DVec3::new(pos.x, pos.y, mast_base + clamp.height + carry.offset.z),
         rot: Quat::from_rotation_z(yaw as f32) * carry.rot_offset,
     }
 }
 
-/// The mast height that releases the carried crate `tuning.drop_clearance`
+/// The mast height that releases the carried crate `tuning.set_down_gap`
 /// above the measured top face at `top_z`.
 ///
-/// The carried crate's bottom sits at `mast_base + forks.height +
+/// The carried crate's bottom sits at `mast_base + clamp.height +
 /// carry.offset.z − half_z` (see [`carried_pose`]). `carry.offset.z` was
 /// recorded at pickup with the crate a few millimetres *sunk* into the
-/// ground — the solver's own penetration slop — so aiming the tine top at
+/// ground — the solver's own penetration slop — so aiming the grip at
 /// the top face directly would release the new crate about a centimetre
 /// *inside* the one below it. Solving for the mast height that keeps
-/// `drop_clearance` above the **measured** top face, rather than a
+/// `set_down_gap` above the **measured** top face, rather than a
 /// nominal one, cancels that sink out.
-pub fn place_fork_height(top_z: f64, carry: Carry, mast_base: f64, tuning: StackTuning) -> f64 {
-    (top_z - mast_base) - (carry.offset.z - carry.half_extents[2].abs()) + tuning.drop_clearance
+pub fn place_grip_height(top_z: f64, carry: Carry, mast_base: f64, tuning: StackTuning) -> f64 {
+    (top_z - mast_base) - (carry.offset.z - carry.half_extents[2].abs()) + tuning.set_down_gap
 }
 
 /// The height a crate's centre must be released from to make layer `n` of
@@ -1025,7 +1070,7 @@ pub fn place_fork_height(top_z: f64, carry: Carry, mast_base: f64, tuning: Stack
 /// up to [`crate::physics3d::solver::PENETRATION_SLOP`] — would drag the
 /// next drop two millimetres
 /// low, and the error would compound up the stack. Measuring is used to
-/// decide whether a layer has settled, and — via [`place_fork_height`] —
+/// decide whether a layer has settled, and — via [`place_grip_height`] —
 /// to place the next one.
 ///
 /// No longer used by the task's placement (kept: re-exported and tested).
@@ -1036,7 +1081,7 @@ pub fn drop_height_for_layer(
     tuning: StackTuning,
 ) -> f64 {
     let h = crate_half_z.abs() * 2.0;
-    base_z + layer as f64 * h + crate_half_z.abs() + tuning.drop_clearance
+    base_z + layer as f64 * h + crate_half_z.abs() + tuning.set_down_gap
 }
 
 /// Advance the stacking behaviour by one tick.
@@ -1105,7 +1150,7 @@ fn stack_tick<T: TileSource>(
     task.tick_blacklist(dt);
 
     let pos = agent_transform.pos;
-    // The ground under the machine, which every fork height is measured
+    // The ground under the machine, which every grip height is measured
     // from. Read once per tick: the machine does not move inside it.
     let base = mast_base(ground, pos);
 
@@ -1113,22 +1158,22 @@ fn stack_tick<T: TileSource>(
     // turns square corners, and snapping the hold direction swings the
     // cargo through an arc of twice the carry offset in a single tick.
     //
-    // While the forks are going under a crate, face the **crate** rather
+    // While the arms are going in around a crate, face the **crate** rather
     // than the path. The path is finished by then — the agent has arrived
     // and stopped — so following it leaves the robot pointing whichever
     // way it happened to be walking, which is usually across the crate
-    // rather than at it, and the forks reach out sideways past it.
+    // rather than at it, and the arms reach out sideways past it.
     // Held through the **insertion** too, not just while squaring up.
     //
     // Gating this on `Engaging` alone meant the facing went back to
     // following the path the moment the machine started driving in, so it
     // squared up perfectly and then swung off line over the next metre —
     // measured at 9 and 24 degrees of skew at the moment of pickup, which
-    // is the crate visibly snapping straight as it lands on the forks.
+    // is the crate visibly snapping straight as the arms close on it.
     //
     // And it is the crate's own *face normal* that is held, not the
     // bearing to its centre: the bearing moves as the machine closes, so
-    // aiming at it turns the machine as it drives and the tines arrive
+    // aiming at it turns the machine as it drives and the arms arrive
     // crabbed.
     let engaging_target = matches!(
         task.state,
@@ -1138,14 +1183,14 @@ fn stack_tick<T: TileSource>(
     .flatten()
     .and_then(|id| crates.iter().find(|c| c.id == id))
     .map(|c| {
-        let (_, into) = fork_approach_pose(c.pos, c.rot, pos, task.tuning.fork_standoff);
+        let (_, into) = approach_pose(c.pos, c.rot, pos, task.tuning.clamp_standoff);
         into
     });
 
     // And once the haul is close to the stack, face the **column**. The
     // path leads to a tile beside the tower, not to the tower, so
-    // following it leaves the forks pointing past it — and the cargo,
-    // which rides out along the forks, lands anywhere but on the pile.
+    // following it leaves the arms pointing past it — and the cargo,
+    // which rides out between the arms, lands anywhere but on the pile.
     // Squared to the **stack's own faces**, the same way the pickup is
     // squared to the crate's.
     //
@@ -1181,7 +1226,7 @@ fn stack_tick<T: TileSource>(
     // bearing to its centre — tiles are axis-aligned, so this is the
     // honest target either way.
     .map(|(p, rot)| {
-        let (_, into) = fork_approach_pose(p, rot, pos, task.tuning.fork_standoff);
+        let (_, into) = approach_pose(p, rot, pos, task.tuning.clamp_standoff);
         yawed(into, -aim)
     });
 
@@ -1229,17 +1274,18 @@ fn stack_tick<T: TileSource>(
     }
 
     // Known gap: the mast only moves in the states that step it, so
-    // between jobs the tines stay wherever `Withdrawing` left them —
+    // between jobs the clamp stays wherever `Withdrawing` left it —
     // measured at 0.85 m when the next `Engaging` began — and the machine
-    // walks to its next crate with the forks in the air. `Withdrawing`
+    // walks to its next crate with the arms in the air. `Withdrawing`
     // sets the rest-height *target*; nothing gets there until `Engaging`.
     //
     // Stepping the mast here for Idle/Fetching/Settling/Hauling was tried
     // and cost a placed crate: `--verify` went from `[2, 2, 1, 0]` to
     // `[2, 1, 1, 0]`, deterministically, with the second crate on spot 1
-    // coming off after the next haul. The tines have no collider, so the
+    // coming off after the next haul (measured with forks; the arms have
+    // no collider either). The tines had no collider, so the
     // mechanism is not obvious and has not been measured; until it is,
-    // forks riding high between jobs is the lesser fault.
+    // a clamp riding high between jobs is the lesser fault.
 
     match task.state {
         StackState::Idle => {
@@ -1306,20 +1352,12 @@ fn stack_tick<T: TileSource>(
             let reach = plane.flatten(info.pos - pos).length();
             let grounded = super::grounded(agent, pos, ground);
             if reach <= task.tuning.pickup_reach && grounded {
-                // Stop and put the forks down. The crate stays dynamic
-                // and stays where it is: it is not picked up until the
-                // tines are actually under it.
-                //
-                // Tine *top* to the crate's *bottom* face — "lower or
-                // raise tines to box height", the step that used to not
-                // exist at all: the forks always went to floor rest
-                // height regardless of where the crate was. For a crate
-                // resting on the ground this puts the tines flush with the
-                // ground under it (bottoms 6 cm into it); there is no
-                // pallet gap here, and that is accepted — pallet slots
-                // are a future item, not this one.
+                // Stop, bring the grip to the crate's mid-height and open
+                // the arms. The crate stays dynamic and stays where it is:
+                // it is not picked up until the arms are shut on it.
                 agent.stop();
-                task.forks.target = fork_target_for(&info, ground, base);
+                task.clamp.target = grip_target_for(&info, base);
+                task.clamp.width_target = task.tuning.open_width;
                 task.lift_clock = 0.0;
                 task.state = StackState::Engaging;
                 return StackAction::None;
@@ -1347,26 +1385,27 @@ fn stack_tick<T: TileSource>(
 
             task.lift_clock += dt;
             // Re-targeted every tick — idempotent, and the Fetching-edge
-            // set stays — so a crate that moves during the line-up is
-            // still met at its own bottom face rather than one it has
-            // since left.
-            task.forks.target = fork_target_for(&info, ground, base);
-            let arrived = task.forks.step(task.tuning.lift_rate, dt);
+            // set stays — so a crate that moves during the line-up, or a
+            // machine that shuffles onto different ground, still meets the
+            // crate at its own mid-height.
+            task.clamp.target = grip_target_for(&info, base);
+            task.clamp.width_target = task.tuning.open_width;
+            let arrived = task.clamp.step(&task.tuning, dt);
 
-            // Step 1: square on to one face, a standoff back, tines clear.
+            // Step 1: square on to one face, a standoff back, arms clear.
             //
             // The walker put the machine *near* the crate on whatever
             // bearing its last path leg ran — usually across the crate
-            // rather than at it. `fork_approach_pose` picks the nearest
-            // cardinal face instead, so the drive-in runs along a fork
-            // axis and between two faces rather than into a corner.
+            // rather than at it. `approach_pose` picks the nearest
+            // cardinal face instead, so the drive-in runs square to a face
+            // and the arms pass along two sides rather than into a corner.
             let (stand, into) =
-                fork_approach_pose(info.pos, info.rot, pos, task.tuning.fork_standoff);
+                approach_pose(info.pos, info.rot, pos, task.tuning.clamp_standoff);
             let lined_up = plane.flatten(pos - stand).length() <= task.tuning.creep_tolerance * 4.0;
 
-            // Turned to face it, as well as forks down. Forks that reach
-            // out sideways past the thing they are supposed to be going
-            // under look exactly as wrong as they are.
+            // Turned to face it, as well as the clamp at height and open.
+            // Arms that reach out sideways past the thing they are
+            // supposed to close on look exactly as wrong as they are.
             let aimed = task.facing.normalize_or_zero().dot(into) > 0.985;
 
             // Get square on to a face of the crate, a standoff back.
@@ -1391,8 +1430,8 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
-            // Lined up, square on, tines down and clear of the crate.
-            // Now drive *in* — the machine moves, not the crate.
+            // Lined up, square on, clamp at height, arms open and clear of
+            // the crate. Now drive *in* — the machine moves, not the crate.
             task.creep_clock = 0.0;
             task.state = StackState::Inserting;
             StackAction::None
@@ -1418,17 +1457,15 @@ fn stack_tick<T: TileSource>(
             }
 
             // The job may have been abandoned from under us — e.g. its
-            // spot filled by another route — between ticks. Bail before
-            // the crate goes kinematic, or this path leaks a permanently
-            // kinematic crate with nowhere to take it.
-            let Some(job) = task.job else {
-                task.carry = None;
+            // spot filled by another route — between ticks. Nothing is
+            // held yet, so there is nothing to put down.
+            if task.job.is_none() {
                 task.abandon(agent);
                 return StackAction::None;
-            };
+            }
 
-            // Where the machine must stand for the crate to be sitting on
-            // its tines: exactly `carry_forward` back along the facing.
+            // Where the machine must stand for the crate to be between its
+            // arms: exactly `carry_forward` back along the facing.
             let want = DVec3::new(
                 info.pos.x - task.facing.x * task.tuning.carry_forward,
                 info.pos.y - task.facing.y * task.tuning.carry_forward,
@@ -1436,8 +1473,7 @@ fn stack_tick<T: TileSource>(
             );
             let remaining = creep_remaining(pos, task.facing, want);
 
-            // Hoisted: also used below, both for the lateral correction
-            // and for the pickup-edge `Carry::offset`.
+            // Hoisted: also used below for the lateral correction.
             let f = task.facing.normalize_or_zero();
             let f = if f.length_squared() < 0.5 { DVec3::X } else { f };
             let left = DVec3::new(-f.y, f.x, 0.0);
@@ -1446,7 +1482,7 @@ fn stack_tick<T: TileSource>(
             // tick, not just once at `Engaging`'s `lined_up` latch — omni,
             // so a sideways component is a legal command here. `lat > 0`
             // means the crate sits to the machine's left (matches
-            // `Carry::offset.y = d.dot(left)` below), and commanding
+            // `Carry::offset.y = d.dot(left)` in `Gripping`), and commanding
             // `+left` moves the machine that way, toward the crate's
             // centreline.
             let lat = (info.pos - pos).dot(left);
@@ -1463,12 +1499,12 @@ fn stack_tick<T: TileSource>(
                 // Quick until the tips reach the crate, then slow for the
                 // part that actually matters.
                 //
-                // The whole insertion is only `FORK_REACH` of travel, but
+                // The whole insertion is only `CLAMP_REACH` of travel, but
                 // the machine starts a standoff back from that — and the
                 // approach half has nothing between it and the crate, so
                 // creeping it at the delicate speed is time spent moving
                 // through empty air.
-                let tips_at = FORK_REACH + task.tuning.creep_tolerance;
+                let tips_at = CLAMP_REACH + task.tuning.creep_tolerance;
                 let cruise = if remaining > tips_at {
                     task.tuning.creep_speed
                 } else {
@@ -1504,10 +1540,53 @@ fn stack_tick<T: TileSource>(
                 };
             }
 
-            // The tines are under it. *Now* it is cargo: it goes
+            // In position: the crate is between the arms. Close them.
+            task.clamp.width_target = task.tuning.grip_width;
+            task.lift_clock = 0.0;
+            task.state = StackState::Gripping;
+            StackAction::Creep { velocity: DVec3::ZERO }
+        }
+
+        StackState::Gripping => {
+            let Some(id) = task.target else {
+                task.state = StackState::Idle;
+                return StackAction::None;
+            };
+            let Some(info) = crates.iter().find(|c| c.id == id).copied() else {
+                task.abandon(agent);
+                return StackAction::None;
+            };
+            // The job may have gone from under us between ticks. Bail
+            // before the crate goes kinematic, or this path leaks a
+            // permanently kinematic crate with nowhere to take it.
+            let Some(job) = task.job else {
+                task.carry = None;
+                task.abandon(agent);
+                return StackAction::None;
+            };
+
+            // Standing still while the arms close: a machine that drifts
+            // while gripping shoves the crate with one pad before the
+            // other arrives.
+            task.lift_clock += dt;
+            let shut = task.clamp.step(&task.tuning, dt);
+            if !shut {
+                if task.lift_clock >= task.tuning.lift_timeout {
+                    task.blacklist_crate(id);
+                    task.abandon(agent);
+                    return StackAction::None;
+                }
+                return StackAction::Creep { velocity: DVec3::ZERO };
+            }
+
+            let f = task.facing.normalize_or_zero();
+            let f = if f.length_squared() < 0.5 { DVec3::X } else { f };
+            let left = DVec3::new(-f.y, f.x, 0.0);
+
+            // The arms are shut on it. *Now* it is cargo: it goes
             // kinematic on this edge and not before, so it sits on the
-            // floor under gravity and under contacts right up to the
-            // moment the forks take its weight.
+            // ground under gravity and under contacts right up to the
+            // moment the clamp takes its weight.
             //
             // Record its actual pose *relative to the machine*, in the
             // facing frame — this is the whole carry model. The crate
@@ -1517,8 +1596,6 @@ fn stack_tick<T: TileSource>(
             // offset recorded here **is** where the crate already is, and
             // every later tick reproduces that same rigid relationship
             // from wherever the machine has moved to since.
-            //
-            // `f`/`left` reused from the hoisted bindings above.
             let d = info.pos - pos;
             let yaw = f.y.atan2(f.x) as f32;
             task.carry = Some(Carry {
@@ -1527,13 +1604,13 @@ fn stack_tick<T: TileSource>(
                 offset: DVec3::new(
                     d.dot(f),
                     d.dot(left),
-                    info.pos.z - (base + task.forks.height),
+                    info.pos.z - (base + task.clamp.height),
                 ),
                 // Level, not as it lay. A crate on a hillside is tilted
-                // by the slope, and the tines are level: taking its
-                // weight seats it flat on them. Keeping the tilt would
-                // carry it all the way to the stack and set it down on a
-                // corner.
+                // by the slope, and the clamp is square to gravity:
+                // closing the pads squares it up between them. Keeping
+                // the tilt would carry it all the way to the stack and set
+                // it down on a corner.
                 rot_offset: Quat::from_rotation_z(-yaw) * level(info.rot),
             });
             task.target = None;
@@ -1541,10 +1618,9 @@ fn stack_tick<T: TileSource>(
             task.lift_clock = 0.0;
             // Step 3: lift a little, not to full height. Travelling with
             // the load high is what makes a laden machine tip. Relative
-            // to where the tines already are, not to the floor rest
-            // height — Fetching may have parked them anywhere from 0 up
-            // to the crate's own height.
-            task.forks.target = task.forks.height + task.tuning.place_clearance;
+            // to where the grip already is — the crate's own mid-height,
+            // wherever that was.
+            task.clamp.target = task.clamp.height + task.tuning.place_clearance;
             task.state = StackState::Lifting;
 
             // Plan the haul *before* committing to the lift, and give the
@@ -1582,7 +1658,7 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
 
             // Tipped over while lifting: put it down where it is rather
             // than swinging it around.
@@ -1595,7 +1671,7 @@ fn stack_tick<T: TileSource>(
                 return release_here(task, agent, pose);
             }
 
-            if task.forks.step(task.tuning.lift_rate, dt) {
+            if task.clamp.step(&task.tuning, dt) {
                 task.lift_clock = 0.0;
                 task.state = StackState::Hauling;
             }
@@ -1616,7 +1692,7 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
@@ -1635,13 +1711,13 @@ fn stack_tick<T: TileSource>(
             // Step 6: the measured top face **plus a little bit**, so the
             // load clears the crate below on the way in rather than being
             // dragged across its top face.
-            task.forks.target =
-                place_fork_height(top.z, carry, base, task.tuning)
+            task.clamp.target =
+                place_grip_height(top.z, carry, base, task.tuning)
                     + task.tuning.place_clearance;
 
             task.lift_clock += dt;
             let timed_out = task.lift_clock >= task.tuning.lift_timeout;
-            if !task.forks.step(task.tuning.lift_rate, dt) && !timed_out {
+            if !task.clamp.step(&task.tuning, dt) && !timed_out {
                 return StackAction::Creep { velocity: DVec3::ZERO };
             }
             if timed_out {
@@ -1669,7 +1745,7 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
@@ -1715,7 +1791,7 @@ fn stack_tick<T: TileSource>(
             // aligning at `carry_forward` puts the load over the stack
             // while the machine is still turning, and the crates touch.
             let (stand, into) =
-                fork_approach_pose(column, rot, pos, task.tuning.fork_standoff);
+                approach_pose(column, rot, pos, task.tuning.clamp_standoff);
             // Twisted by the load's own residual square-up, so the
             // *cargo* — not just the machine — arrives square to the box
             // below. See `Carry::square_yaw`.
@@ -1799,7 +1875,7 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
@@ -1808,27 +1884,28 @@ fn stack_tick<T: TileSource>(
                 return release_here(task, agent, pose);
             }
 
-            // Step 7: down onto the measured top face, `drop_clearance`
-            // above it, the same target `Raising` closed on.
+            // Step 7: down until the load is resting on the measured top
+            // face — its bottom `set_down_gap` above it — the same target
+            // `Raising` overshot by `place_clearance`.
             let (top, _) = board.place_target(job.spot, plane, ground, crates, task.tuning);
-            task.forks.target = place_fork_height(top.z, carry, base, task.tuning);
+            task.clamp.target = place_grip_height(top.z, carry, base, task.tuning);
 
             task.lift_clock += dt;
             let timed_out = task.lift_clock >= task.tuning.lift_timeout;
-            if !task.forks.step(task.tuning.lift_rate, dt) && !timed_out {
+            if !task.clamp.step(&task.tuning, dt) && !timed_out {
                 return StackAction::Creep { velocity: DVec3::ZERO };
             }
 
-            // Resting on the stack. Let go **from the forks**, not from
-            // the column.
+            // Resting on the stack. Let go **where the clamp holds it**,
+            // not at the column.
             //
             // Releasing at the column is what made the crate jump at this
             // end of the haul: the agent stands off the stack, so the
             // cargo was teleported the remaining distance to the tower on
-            // the frame it was let go. A forklift sets its load down where
-            // its forks are; if the forks are not over the tower, the
-            // agent has not driven close enough, and that is a placement
-            // problem rather than something to paper over by flinging.
+            // the frame it was let go. A machine sets its load down where
+            // it is holding it; if that is not over the tower, the agent
+            // has not driven close enough, and that is a placement problem
+            // rather than something to paper over by flinging.
             //
             // The rotation is the carried `pose.rot`, not identity. The
             // load was already aimed square to the stack below during
@@ -1844,26 +1921,23 @@ fn stack_tick<T: TileSource>(
             task.settle_clock = 0.0;
             task.lift_clock = 0.0;
             task.creep_clock = 0.0;
-            // Step 8 comes next: drop the tines out from under it and
-            // back straight out before turning away.
+            // Step 8 comes next: open the arms off it, then back straight
+            // out before turning away.
             task.withdraw_from = Some(pos);
-            task.forks.target =
-                (task.forks.height - task.tuning.tine_drop).max(task.tuning.fork_rest_height);
-            task.state = StackState::Withdrawing;
+            task.clamp.width_target = task.tuning.open_width;
+            task.state = StackState::Releasing;
             let _ = timed_out;
 
             // The agent is deliberately *not* given a goal here. It backs
             // straight out under `Withdrawing` first; routing away while
-            // the tines are still inside the stack is what sweeps them
-            // through it.
+            // the arms are still either side of the stack is what sweeps
+            // them through it.
             agent.stop();
 
-            // The crate is released `drop_clearance` above the *measured*
-            // top face and falls that far — not zero. `velocity: ZERO`
-            // still stands: that drop is small enough to land under
-            // `RESTITUTION_THRESHOLD` (see `place_fork_height` and the
-            // tuning derivation), so it does not need the downward nudge
-            // `RELEASE_SPEED` gives a crate let go higher up, in mid-air.
+            // Released resting on the *measured* top face, `set_down_gap`
+            // above it, at rest: set down, not dropped. The downward nudge
+            // `RELEASE_SPEED` gives an emergency release is for a crate let
+            // go in mid-air.
             StackAction::Release {
                 id: carry.id,
                 pose: drop,
@@ -1871,21 +1945,32 @@ fn stack_tick<T: TileSource>(
             }
         }
 
+        StackState::Releasing => {
+            // Standing still while the arms open: backing off with one pad
+            // still on the crate drags it off the stack.
+            task.lift_clock += dt;
+            if !task.clamp.step(&task.tuning, dt) && task.lift_clock < task.tuning.lift_timeout {
+                return StackAction::Creep { velocity: DVec3::ZERO };
+            }
+            task.lift_clock = 0.0;
+            task.creep_clock = 0.0;
+            task.state = StackState::Withdrawing;
+            StackAction::Creep { velocity: DVec3::ZERO }
+        }
+
         StackState::Withdrawing => {
             task.creep_clock += dt;
-            // The mast drops clear of the crate while the machine reverses
-            // — both at once, the way a real one does it.
-            task.forks.step(task.tuning.lift_rate, dt);
+            task.clamp.step(&task.tuning, dt);
 
             let started = task.withdraw_from.unwrap_or(pos);
             let travelled = plane.flatten(pos - started).length();
-            // Far enough that the tine tips are clear of the crate's
-            // near face — which is the *tine reach*, not the whole
-            // carry offset. The load sat `carry_forward` out, but the
-            // tips only ever reached `FORK_REACH` past the chassis,
-            // so backing the full offset reverses half a metre
-            // further than it needs to and costs 290 ticks a cycle.
-            let clear = travelled >= FORK_REACH + task.tuning.creep_tolerance;
+            // Far enough that the arm tips are clear of the crate's near
+            // face — which is the *arm reach*, not the whole carry
+            // offset. The load sat `carry_forward` out, but the tips only
+            // ever reached `CLAMP_REACH` past the chassis, so backing the
+            // full offset reverses half a metre further than it needs to
+            // and costs 290 ticks a cycle.
+            let clear = travelled >= CLAMP_REACH + task.tuning.creep_tolerance;
 
             if !clear && task.creep_clock < task.tuning.creep_timeout {
                 return StackAction::Creep {
@@ -1893,11 +1978,11 @@ fn stack_tick<T: TileSource>(
                 };
             }
 
-            // Clear of the stack. Step 9: down to transport height, and
-            // only now is it safe to turn away and look for the next one.
+            // Clear of the stack. Step 9: back to rest height, and only
+            // now is it safe to turn away and look for the next one.
             task.withdraw_from = None;
             task.creep_clock = 0.0;
-            task.forks.target = task.tuning.fork_rest_height;
+            task.park_clamp();
             task.state = StackState::Settling;
             StackAction::None
         }
@@ -1907,7 +1992,7 @@ fn stack_tick<T: TileSource>(
                 task.state = StackState::Idle;
                 return StackAction::None;
             };
-            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
 
             // Tipped over: the hold point has swung out over open space
             // and the cargo is sweeping the scene sideways. Put it down
@@ -1939,7 +2024,7 @@ fn stack_tick<T: TileSource>(
             let offset = plane.flatten(pos - column).length();
             if offset <= task.tuning.place_reach {
                 // Close enough to aim: drive at a standing spot one
-                // `carry_forward` short of the tower, so the forks — and
+                // `carry_forward` short of the tower, so the arms — and
                 // the cargo riding on them — end up over the pile.
                 //
                 // The direction is taken from where the agent *is*, once,
@@ -1998,7 +2083,7 @@ fn stack_tick<T: TileSource>(
                     // never take a step (see above). `Lining` is what
                     // corrects per tick, once the mast is at height.
                     let (aim, _) =
-                        fork_approach_pose(column, rot, pos, task.tuning.haul_standoff);
+                        approach_pose(column, rot, pos, task.tuning.haul_standoff);
                     agent.set_goal(DVec3::new(aim.x, aim.y, ground.height(DVec2::new(aim.x, aim.y))));
                     // Planned with the stack **unblocked**. The standing
                     // spot is inside the site tile, and
@@ -2087,7 +2172,7 @@ fn stack_tick<T: TileSource>(
 /// `rot` with its tilt taken out: whichever of the box's axes is nearest
 /// vertical is turned to point straight up (or down) by the smallest
 /// rotation that does it. The box keeps its heading and which face is on
-/// top, which is what a crate settling onto level tines keeps.
+/// top, which is what a crate squared up between two pads keeps.
 fn level(rot: Quat) -> Quat {
     let axes = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].map(|a| rot * a);
     let up = axes
@@ -2098,17 +2183,14 @@ fn level(rot: Quat) -> Quat {
     (Quat::from_rotation_arc(up, to) * rot).normalize()
 }
 
-/// The mast height that meets `crate_` at its bottom face, measured from
+/// The grip height that meets `crate_` at its mid-height, measured from
 /// the mast base.
 ///
-/// Never below the ground **under the crate**: a crate sunk a few
-/// millimetres into the ground by the solver's slop would otherwise send
-/// the tines under the surface after it. On a level floor that floor was
-/// the mast base, and this was a clamp at zero; on a hill the crate can
-/// sit well above or below the machine.
-fn fork_target_for(crate_: &CrateInfo, ground: &Heightfield, base: f64) -> f64 {
-    let under = ground.height(DVec2::new(crate_.pos.x, crate_.pos.y));
-    (crate_.pos.z - crate_.half_extents[2].abs() - base).max(under - base)
+/// Wherever the crate lies — above the machine or below it on a hill — the
+/// pads close on its middle. There is nothing to keep out of the ground:
+/// a crate's middle is half a crate above whatever it is resting on.
+fn grip_target_for(crate_: &CrateInfo, base: f64) -> f64 {
+    crate_.pos.z - base
 }
 
 /// Put the carried crate down where the agent is standing.
@@ -2119,10 +2201,10 @@ fn release_here(task: &mut StackTask, agent: &mut Agent3D, pose: CarryPose) -> S
     task.job = None;
     task.state = StackState::Idle;
     agent.stop();
-    // Reset the mast rather than leaving it wherever the abandoned carry
-    // left it — otherwise the next `Fetching` pickup starts with the
-    // tines already at some arbitrary height instead of parked.
-    task.forks.target = task.tuning.fork_rest_height;
+    // Reset the clamp rather than leaving it wherever the abandoned carry
+    // left it — otherwise the next pickup starts with the arms shut at
+    // some arbitrary height instead of parked open.
+    task.park_clamp();
     // The pose is handed back as-is, including its rotation — an
     // emergency drop (tipped over, timed out, wedged) does not square the
     // crate up the way a normal `Placing` release does, and a crate that
@@ -2135,22 +2217,22 @@ fn release_here(task: &mut StackTask, agent: &mut Agent3D, pose: CarryPose) -> S
     }
 }
 
-/// Where a machine should stand to put its forks into a crate.
+/// Where a machine should stand to put its arms either side of a crate.
 ///
 /// Square on to one face, `standoff` back from the crate's centre along
 /// that face's normal, so driving straight forward from here takes the
-/// tines in along the fork axis and between the crate's faces rather than
+/// arms in along two faces of the crate rather than
 /// across a corner.
 ///
 /// # Why a cardinal face and not the bearing to the crate
 ///
 /// A crate is a box. Approaching on the bearing the machine happens to
-/// arrive on means meeting it at whatever angle that is, and a fork
+/// arrive on means meeting it at whatever angle that is, and an arm
 /// entering a box off-axis catches a corner and shoves it. Picking the
 /// nearest face makes the approach square by construction, and the four
 /// faces are exactly the four directions a 4-connected route can leave
 /// from anyway.
-pub fn fork_approach_pose(
+pub fn approach_pose(
     crate_pos: DVec3,
     crate_rot: Quat,
     from: DVec3,
@@ -2163,7 +2245,7 @@ pub fn fork_approach_pose(
     // Squaring up to world axes lines the machine up with north rather
     // than with the box, so a crate lying at any other angle got picked
     // up skew — and then snapped straight as it became cargo, which
-    // reads as the box magically squaring itself on the forks. A machine
+    // reads as the box magically squaring itself in the clamp. A machine
     // lines up with its load.
     let fx = (crate_rot * glam::Vec3::X).as_dvec3();
     let face_x = DVec3::new(fx.x, fx.y, 0.0).normalize_or_zero();
@@ -2200,18 +2282,18 @@ fn yawed(v: DVec3, by: f64) -> DVec3 {
 }
 
 /// How far a machine still has to creep, along its own facing, to put
-/// the tines where they should be.
+/// the arms where they should be.
 ///
 /// Positive means forward, negative means back out. The result is signed
 /// distance along `facing` only: sideways error is deliberately ignored,
-/// because a fork already lined up on a face has none worth correcting
+/// because a clamp already lined up on a face has none worth correcting
 /// and chasing it would make the machine crab sideways into the crate.
 ///
 /// # Why this is not the walker's job
 ///
 /// [`super::drive_agent`] routes over tiles and stops within
 /// `goal_radius` — 0.30 m by default, on whichever side it approached
-/// from. Fork insertion needs a tolerance an order of magnitude tighter
+/// from. Putting arms around a crate needs a tolerance an order of magnitude tighter
 /// than that along one axis. So the approach uses the walker to get
 /// *near* and this to close the last half metre, which is the same split
 /// a real machine makes between driving and jockeying.
@@ -2260,7 +2342,7 @@ fn drive_to_pose(
     // Generous next to `creep_tolerance`: this is "close enough to stop",
     // and a tighter one only makes the machine hunt.
     let on_spot = task.tuning.creep_tolerance * 2.0;
-    // cos(4 degrees). Tight enough that the tines go in square, loose
+    // cos(4 degrees). Tight enough that the arms go in square, loose
     // enough that the facing filter can actually reach it.
     const AIMED: f64 = 0.9976;
 
@@ -2330,9 +2412,14 @@ mod tests {
         )
     }
 
-    /// The mast, parked.
-    fn parked(t: StackTuning) -> Forks {
-        Forks { height: t.fork_rest_height, target: t.fork_rest_height }
+    /// The clamp, parked.
+    fn parked(t: StackTuning) -> Clamp {
+        Clamp {
+            height: t.clamp_rest_height,
+            target: t.clamp_rest_height,
+            width: t.open_width,
+            width_target: t.open_width,
+        }
     }
 
     /// The cargo must clear the agent's own body, or the solver spends
@@ -2358,13 +2445,10 @@ mod tests {
     fn the_carry_offset_clears_the_finished_stack() {
         let t = tuning();
         let crate_half_z = 0.5;
-        // `carry_up` is now the height of the tine *tops* above the
-        // floor, and the tine top is the cargo's bottom face — so it is
-        // the cargo bottom directly, with no agent term. The geometry
-        // being asserted is unchanged; the frame it is expressed in is
-        // not, and the old arithmetic quietly kept passing in the new
-        // frame for the wrong reason.
-        let cargo_bottom = t.carry_up;
+        // `carry_up` is the grip height above the mast base, and the
+        // grip is the cargo's centre — so the cargo's bottom face is half
+        // a crate below it.
+        let cargo_bottom = t.carry_up - crate_half_z;
         // Top of a two-high stack, which is what exists while the third
         // layer is being carried in.
         let stack_top = 2.0 * (crate_half_z * 2.0);
@@ -2374,33 +2458,44 @@ mod tests {
         );
     }
 
-    /// The drop must not bounce. This encodes the *derivation* rather
-    /// than the number, so raising the clearance to something rounder
-    /// fails loudly instead of producing an intermittently bouncing pile.
+    /// A set-down is a set-down: the crate is let go at rest with its
+    /// bottom a hair above what it lands on, so it arrives far below the
+    /// speed at which the solver starts bouncing things.
     #[test]
-    fn the_drop_lands_below_the_restitution_threshold() {
+    fn a_set_down_lands_far_below_the_restitution_threshold() {
         let t = tuning();
         let g = crate::physics3d::GRAVITY.z.abs();
-        // Energies add, not speeds: v = sqrt(v0² + 2gh).
-        let impact = (RELEASE_SPEED * RELEASE_SPEED + 2.0 * g * t.drop_clearance).sqrt();
+        let threshold = crate::physics3d::solver::RESTITUTION_THRESHOLD;
+        let impact = (2.0 * g * t.set_down_gap).sqrt();
         assert!(
-            impact < RESTITUTION_THRESHOLD,
-            "a crate dropped from {} arrives at {impact:.3} m/s, at or past the \
-             {RESTITUTION_THRESHOLD} m/s threshold, and will bounce off the stack",
-            t.drop_clearance,
+            impact < threshold * 0.25,
+            "a crate set down from {} arrives at {impact:.3} m/s — that is a drop, \
+             not a set-down, against the {threshold} m/s bounce threshold",
+            t.set_down_gap,
         );
     }
 
-    /// And it must still clear the overlap the solver deliberately keeps,
-    /// or a crate is released already intersecting what it lands on.
+    /// But it is released clear of what it lands on, never already inside
+    /// it, or the solver shoves it out sideways as it lets go.
     #[test]
-    fn the_drop_clearance_exceeds_the_penetration_slop() {
+    fn a_set_down_releases_within_the_gap_of_the_measured_top() {
         let t = tuning();
-        assert!(
-            t.drop_clearance > crate::physics3d::solver::PENETRATION_SLOP * 4.0,
-            "drop_clearance {} is within the solver's own slop",
-            t.drop_clearance,
-        );
+        let slop = crate::physics3d::solver::PENETRATION_SLOP;
+        assert!(t.set_down_gap > 0.0 && t.set_down_gap < slop);
+        // A crate gripped 3 mm off-centre, placed from a mast standing
+        // 0.2 m below the stack's base: its bottom face ends up exactly the
+        // gap above the measured top.
+        let carry = Carry {
+            id: CrateId(1),
+            half_extents: [0.5; 3],
+            offset: DVec3::new(1.2, 0.0, -0.003),
+            rot_offset: Quat::IDENTITY,
+        };
+        let (top_z, base) = (1.43, -0.2);
+        let clamp = Clamp { height: place_grip_height(top_z, carry, base, t), ..parked(t) };
+        let pose = carried_pose(DVec3::new(0.0, 0.0, 0.3), DVec3::X, clamp, carry, base);
+        let bottom = pose.pos.z - 0.5;
+        assert!((bottom - top_z - t.set_down_gap).abs() < 1e-12, "bottom at {bottom}");
     }
 
     /// Layer heights come from the nominal crate size, so settling error
@@ -2411,70 +2506,100 @@ mod tests {
         let z0 = drop_height_for_layer(0.0, 0, 0.5, t);
         let z1 = drop_height_for_layer(0.0, 1, 0.5, t);
         let z2 = drop_height_for_layer(0.0, 2, 0.5, t);
-        assert!((z0 - (0.5 + t.drop_clearance)).abs() < 1e-9, "layer 0 at {z0}");
+        assert!((z0 - (0.5 + t.set_down_gap)).abs() < 1e-9, "layer 0 at {z0}");
         assert!((z1 - z0 - 1.0).abs() < 1e-9, "layer 1 is {} above layer 0", z1 - z0);
         assert!((z2 - z1 - 1.0).abs() < 1e-9, "layer 2 is {} above layer 1", z2 - z1);
     }
 
-    /// `offset.z` is recorded a few millimetres *sunk* into the floor at
-    /// pickup — here `0.49` against a `0.5` half-height, 1 cm of sink — so
-    /// the fork height has to correct for it, not just clear the measured
-    /// top face by `drop_clearance`.
+    /// `offset.z` is recorded wherever the grip closed — here 1 cm off the
+    /// crate's centre — so the grip height has to correct for it, not just
+    /// put the grip half a crate above the measured top face.
     #[test]
-    fn place_fork_height_clears_the_measured_top_face() {
+    fn place_grip_height_clears_the_measured_top_face() {
         let t = tuning();
         let carry = Carry {
             id: CrateId(1),
             half_extents: [0.5, 0.5, 0.5],
-            offset: DVec3::new(0.0, 0.0, 0.49),
+            offset: DVec3::new(0.0, 0.0, -0.01),
             rot_offset: Quat::IDENTITY,
         };
         let top_z = 1.0;
         let mast_base = 0.0;
-        let got = place_fork_height(top_z, carry, mast_base, t);
-        let want = 1.01 + t.drop_clearance;
+        let got = place_grip_height(top_z, carry, mast_base, t);
+        let want = 1.51 + t.set_down_gap;
         assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
     }
 
-    /// The tines have somewhere to be.
-    ///
-    /// `carry_forward` is where the load rides, so the gap between the
-    /// machine's front face and the load's near face is exactly the space
-    /// the forks occupy. Sized only to dodge the solver's contact
-    /// tolerance — 5 cm, as it was — the mesh has nowhere to go and gets
-    /// drawn straight through the crate. Measured at 0.8 m of tine inside
-    /// a box the machine was supposed to be carrying.
+    /// The arms grip the crate along its whole side, not by one end.
     #[test]
-    fn the_tines_span_the_whole_crate() {
+    fn the_arms_reach_past_the_crate_centre() {
         let t = tuning();
-        // Half the machine and half the crate are both 0.5 here, so the
-        // crate is 1.0 deep.
-        let crate_depth = 1.0;
+        // How much of the crate's 1 m side the pads cover, measured from
+        // the chassis front face: the load's near face is `carry_forward -
+        // crate_half` from the machine's centre, and the arms end
+        // `CLAMP_REACH` past the front face.
+        let near_face = t.carry_forward - 0.5 - 0.5;
+        let covered = (CLAMP_REACH - near_face).min(1.0);
         assert!(
-            FORK_REACH >= crate_depth - 1e-9,
-            "tines reach {FORK_REACH:.2} m under a {crate_depth:.2} m crate \
-             — the load is carried on the tips with its far half hanging \
-             off the end",
+            covered > 0.5,
+            "the pads cover only {covered:.2} m of a 1 m side — they close short of              the load's centre and hold it by one end",
         );
 
-        // And the load sits back against the mast rather than out on the
-        // tips: the gap between the chassis face and the crate's near
-        // face is the solver clearance, not a fork length.
+        // And the load sits back against the carriage rather than out at
+        // the arm tips.
         let gap = t.carry_forward - 0.5 - 0.5;
         assert!(
-            gap > 0.0 && gap < FORK_REACH * 0.5,
+            gap > 0.0 && gap < CLAMP_REACH * 0.5,
             "the load rides {gap:.3} m off the chassis; it should be hard \
-             against the mast, not carried at arm's length",
+             against the carriage, not carried at arm's length",
         );
+    }
+
+    /// Open, the arms clear the crate's sides; shut, they meet them.
+    #[test]
+    fn the_open_arms_clear_the_crate_sides() {
+        let t = tuning();
+        assert_eq!(t.grip_width, 1.0);
+        let per_side = (t.open_width - t.grip_width) * 0.5;
+        assert!(
+            per_side > t.creep_tolerance * 4.0,
+            "open arms clear each side by {per_side:.3} m, inside what the lateral \
+             correction can leave the machine off-centre",
+        );
+    }
+
+    /// The mast and the arms move at their own rates, and `step` only
+    /// reports arrived when both have.
+    #[test]
+    fn clamp_step_moves_height_and_width_at_their_rates() {
+        let t = tuning();
+        let mut c = parked(t);
+        c.target = c.height + 1.0;
+        c.width_target = t.grip_width;
+        let dt = 1.0 / 60.0;
+        let (h0, w0) = (c.height, c.width);
+        assert!(!c.step(&t, dt));
+        assert!((c.height - h0 - t.lift_rate * dt as f64).abs() < 1e-9);
+        assert!((w0 - c.width - t.clamp_rate * dt as f64).abs() < 1e-9);
+        let mut ticks = 1;
+        while !c.step(&t, dt) {
+            ticks += 1;
+            assert!(ticks < 1000);
+        }
+        assert!(c.settled());
+        assert_eq!((c.height, c.width), (h0 + 1.0, t.grip_width));
+        // The slower of the two sets the pace.
+        let slowest = (1.0 / t.lift_rate).max((w0 - t.grip_width) / t.clamp_rate);
+        assert!(((ticks as f64) * dt as f64 - slowest).abs() < 2.0 * dt as f64);
     }
 
     /// A loaded machine stops far enough back that its **load** clears
     /// the stack, with the walker's slop already paid for.
     ///
-    /// `fork_standoff` is sized for an empty machine: tine tips a metre
-    /// out, clear of a crate on the floor. A loaded one reaches further
-    /// than its tines — the load's far face is at `carry_forward +
-    /// crate_half` — and the walker stops within `goal_radius` of its
+    /// `clamp_standoff` is sized for an empty machine: arm tips a metre
+    /// out, clear of a crate on the ground. A loaded one is sized by its
+    /// load — the load's far face is at `carry_forward + crate_half` — and
+    /// the walker stops within `goal_radius` of its
     /// goal on either side. Stopping at the empty standoff put the load
     /// 5 cm from the stacked crate, so it arrived up to a quarter of a
     /// metre inside it. That was the collision while lining up before
@@ -2491,24 +2616,24 @@ mod tests {
         // the stacked crate's own half-width.
         let gap = (worst_centre - load_face) - 0.5;
         assert!(
-            gap >= FORK_CLEARANCE - 1e-9,
+            gap >= APPROACH_CLEARANCE - 1e-9,
             "after the walker's worst-case stop the load is {gap:.3} m from \
-             the stacked crate; it must keep at least {FORK_CLEARANCE:.3} m",
+             the stacked crate; it must keep at least {APPROACH_CLEARANCE:.3} m",
         );
     }
 
-    /// And at the standoff the tine *tips* are outside the crate, so
-    /// squaring up cannot sweep a metre of fork through it.
+    /// And at the standoff the arm *tips* are outside the crate, so
+    /// squaring up cannot sweep a metre of arm through it.
     #[test]
-    fn the_fork_standoff_keeps_the_tines_clear() {
+    fn the_clamp_standoff_keeps_the_arms_clear() {
         let t = tuning();
         // Where the tips sit relative to the crate's near face. The
-        // machine's centre is `fork_standoff` out; the tips are
-        // `FORK_REACH` ahead of that centre's front face.
-        let tips_to_near_face = t.fork_standoff - 0.5 - FORK_REACH - 0.5;
+        // machine's centre is `clamp_standoff` out; the tips are
+        // `CLAMP_REACH` ahead of that centre's front face.
+        let tips_to_near_face = t.clamp_standoff - 0.5 - CLAMP_REACH - 0.5;
         assert!(
             tips_to_near_face > 0.0,
-            "at the standoff the tine tips are {tips_to_near_face:.3} m \
+            "at the standoff the arm tips are {tips_to_near_face:.3} m \
              past the crate's near face — already inside it before the \
              machine has driven anywhere",
         );
@@ -2516,11 +2641,11 @@ mod tests {
 
     /// The approach is square on to a face, never across a corner.
     ///
-    /// A fork entering a box off-axis catches a corner and shoves it,
+    /// An arm passing a box off-axis catches a corner and shoves it,
     /// which is the whole reason this exists rather than just aiming at
     /// the crate's centre from wherever the machine happens to be.
     #[test]
-    fn the_fork_approach_squares_up_to_a_face() {
+    fn the_approach_squares_up_to_a_face() {
         let c = DVec3::new(4.0, 4.0, 0.5);
         // Coming from several bearings, including diagonals, which are
         // the ones a bearing-based approach gets wrong.
@@ -2531,7 +2656,7 @@ mod tests {
             DVec3::new(1.0, 1.0, 0.35),
             DVec3::new(7.0, 6.5, 0.35),
         ] {
-            let (stand, facing) = fork_approach_pose(c, Quat::IDENTITY, from, 1.5);
+            let (stand, facing) = approach_pose(c, Quat::IDENTITY, from, 1.5);
 
             // Square: the approach runs along exactly one axis.
             let along = DVec3::new(stand.x - c.x, stand.y - c.y, 0.0);
@@ -2552,13 +2677,13 @@ mod tests {
         }
     }
 
-    /// And it stands the asked-for distance back, so the tines start
+    /// And it stands the asked-for distance back, so the arms start
     /// clear of the crate rather than already inside it.
     #[test]
-    fn the_fork_approach_stands_off_by_the_distance_asked_for() {
+    fn the_approach_stands_off_by_the_distance_asked_for() {
         let c = DVec3::new(0.0, 0.0, 0.5);
         for standoff in [0.8, 1.5, 2.0] {
-            let (stand, _) = fork_approach_pose(c, Quat::IDENTITY, DVec3::new(5.0, 0.3, 0.35), standoff);
+            let (stand, _) = approach_pose(c, Quat::IDENTITY, DVec3::new(5.0, 0.3, 0.35), standoff);
             let d = DVec3::new(stand.x - c.x, stand.y - c.y, 0.0).length();
             assert!(
                 (d - standoff).abs() < 1e-9,
@@ -2607,7 +2732,7 @@ mod tests {
     #[test]
     fn the_carry_is_rigid() {
         let t = tuning();
-        let forks = parked(t);
+        let clamp = parked(t);
         let agent_a = DVec3::new(1.0, 2.0, 0.25);
         let facing_a = DVec3::X;
         let crate_pos = DVec3::new(2.5, 2.3, 0.56);
@@ -2622,14 +2747,14 @@ mod tests {
             offset: DVec3::new(
                 d.dot(facing_a),
                 d.dot(left_a),
-                crate_pos.z - (0.0 + forks.height),
+                crate_pos.z - (0.0 + clamp.height),
             ),
             rot_offset: Quat::from_rotation_z(-yaw_a) * crate_rot,
         };
 
         let agent_b = DVec3::new(-3.0, 4.0, 0.25);
         let facing_b = DVec3::Y;
-        let pose = carried_pose(agent_b, facing_b, forks, carry, 0.0);
+        let pose = carried_pose(agent_b, facing_b, clamp, carry, 0.0);
 
         let r = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         let rel = crate_pos - agent_a;
@@ -2657,7 +2782,7 @@ mod tests {
 
         // A zero facing (degenerate — the agent is stationary on the tick
         // it picks a crate up) must still produce a finite pose.
-        let degenerate = carried_pose(agent_b, DVec3::ZERO, forks, carry, 0.0);
+        let degenerate = carried_pose(agent_b, DVec3::ZERO, clamp, carry, 0.0);
         assert!(degenerate.pos.is_finite(), "degenerate facing gave {:?}", degenerate.pos);
     }
 
@@ -2716,52 +2841,47 @@ mod tests {
     fn a_pickup_on_a_hillside_does_not_move_the_crate() {
         let g = hillside();
         let agent = DVec3::new(2.0, -1.0, 0.0);
-        let forks = Forks { height: 0.2, target: 0.2 };
+        let clamp = Clamp { height: 0.7, target: 0.7, ..parked(tuning()) };
         let crate_pos = DVec3::new(3.25, -1.0, g.height(DVec2::new(3.25, -1.0)) + 0.5);
         let base = mast_base(&g, agent);
         // What `Inserting` records at the pickup edge.
         let carry = Carry {
             id: CrateId(7),
             half_extents: [0.5; 3],
-            offset: DVec3::new(1.25, 0.0, crate_pos.z - (base + forks.height)),
+            offset: DVec3::new(1.25, 0.0, crate_pos.z - (base + clamp.height)),
             rot_offset: Quat::IDENTITY,
         };
-        let held = carried_pose(agent, DVec3::X, forks, carry, base);
+        let held = carried_pose(agent, DVec3::X, clamp, carry, base);
         assert!((held.pos - crate_pos).length() < 1e-12, "pickup moved the crate to {:?}", held.pos);
 
         // Driven a metre uphill, the load climbs exactly as the ground
         // under the machine does.
         let ahead = agent + DVec3::new(1.0, 0.0, 0.0);
-        let moved = carried_pose(ahead, DVec3::X, forks, carry, mast_base(&g, ahead));
+        let moved = carried_pose(ahead, DVec3::X, clamp, carry, mast_base(&g, ahead));
         let climb = mast_base(&g, ahead) - base;
         assert!((moved.pos.z - held.pos.z - climb).abs() < 1e-12);
     }
 
-    /// The tines meet a crate at its bottom face wherever it lies — above
-    /// the machine or below it — and never dive under the ground it is
-    /// lying on.
+    /// The clamp meets a crate at its middle wherever it lies — above the
+    /// machine or below it on a hill.
     #[test]
-    fn the_forks_meet_a_crate_at_its_bottom_face_uphill_or_down() {
+    fn the_clamp_grips_a_crate_at_its_centre_uphill_or_down() {
         let g = hillside();
-        let crate_at = |x: f64, sink: f64| CrateInfo {
+        let crate_at = |x: f64| CrateInfo {
             id: CrateId(1),
-            pos: DVec3::new(x, 0.0, g.height(DVec2::new(x, 0.0)) + 0.5 - sink),
+            pos: DVec3::new(x, 0.0, g.height(DVec2::new(x, 0.0)) + 0.5),
             rot: Quat::IDENTITY,
             half_extents: [0.5; 3],
             carried_by_other: false,
             sleeping: true,
         };
         let base = mast_base(&g, DVec3::ZERO);
-        let up = crate_at(1.25, 0.0);
-        assert!((fork_target_for(&up, &g, base) - (up.pos.z - 0.5 - base)).abs() < 1e-12);
-        assert!(fork_target_for(&up, &g, base) > 0.0, "uphill crate is above the mast base");
-        let down = crate_at(-1.25, 0.0);
-        assert!(fork_target_for(&down, &g, base) < 0.0, "downhill crate is below the mast base");
-        // Sunk into the ground by the solver's slop: the tines stop at the
-        // ground rather than following it under.
-        let sunk = crate_at(1.25, 0.004);
-        let under = g.height(DVec2::new(1.25, 0.0)) - base;
-        assert!((fork_target_for(&sunk, &g, base) - under).abs() < 1e-12);
+        for x in [1.25, -1.25] {
+            let c = crate_at(x);
+            let grip = grip_target_for(&c, base);
+            assert!((base + grip - c.pos.z).abs() < 1e-12, "grip misses the centre at x={x}");
+        }
+        assert!(grip_target_for(&crate_at(1.25), base) > grip_target_for(&crate_at(-1.25), base));
     }
 
     /// Levelling strips a slope's tilt and nothing else: the heading and

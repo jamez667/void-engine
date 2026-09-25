@@ -341,9 +341,9 @@ impl JobBoard {
     ///
     /// **The spot tile only, not a ring around it.** Blocking a ring kept
     /// an agent's body clear of the tower, and it also kept the agent
-    /// three metres from a tower its forks reach barely one metre over —
+    /// three metres from a tower its arms reach barely one metre over —
     /// so the crate had to be flung the remaining distance, which is the
-    /// teleport at the far end of the haul. A forklift drives up to the
+    /// teleport at the far end of the haul. A machine drives up to the
     /// stack and sets the load down from where it is standing; it does
     /// not stand off and throw. The tower is still protected, by the tile
     /// itself and by the cargo riding above it.
