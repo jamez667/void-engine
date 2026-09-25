@@ -37,9 +37,11 @@
 //! is carved around them with [`field::carve_valley`].
 
 pub mod field;
+pub mod heightfield;
 pub mod noise;
 pub mod river;
 
 pub use field::{apply_delta, carve_valley, hillshade, point_seg_dist, point_seg_dist2, slope, smoothstep};
+pub use heightfield::{Heightfield, SampleRect};
 pub use noise::{fbm, ridged, value_noise, warped};
 pub use river::{catmull_rom, River, RiverNetwork, TraceParams};

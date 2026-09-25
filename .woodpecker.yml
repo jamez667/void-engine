@@ -205,8 +205,18 @@ steps:
       - |
         out=$(cargo test --lib collision::narrow3d:: 2>&1)
         echo "$out"
-        echo "$out" | grep -q "24 passed" || {
-          echo "expected 24 3D narrowphase tests"
+        echo "$out" | grep -q "29 passed" || {
+          echo "expected 29 3D narrowphase tests"
+          exit 1
+        }
+      # The ground the simulation stands on. Physics, the walking agent
+      # and the terrain mesh all read these heights, so a regression in
+      # the interpolation shows up everywhere at once and nowhere clearly.
+      - |
+        out=$(cargo test --lib terrain::heightfield:: 2>&1)
+        echo "$out"
+        echo "$out" | grep -q "11 passed" || {
+          echo "expected 11 heightfield tests"
           exit 1
         }
       - |

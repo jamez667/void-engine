@@ -19,6 +19,8 @@
 
 use glam::{DVec3, Quat};
 
+use crate::terrain::Heightfield;
+
 /// The three local axes of a box with the given orientation.
 ///
 /// The 3D analogue of `narrow::obb_axes`, which builds two axes from a
@@ -371,6 +373,7 @@ pub const MAX_MANIFOLD_POINTS: usize = 4;
 /// Falls back to the single deepest point when the faces are not
 /// parallel enough to clip usefully (an edge or corner contact), which is
 /// the case [`obb_contact_point`] already handles correctly.
+#[allow(clippy::too_many_arguments)] // two full poses, plus the SAT result
 pub fn obb_contact_manifold(
     pos_a: DVec3,
     half_a: [f64; 3],
@@ -481,6 +484,122 @@ pub fn obb_contact_manifold(
 
     if out.len() > MAX_MANIFOLD_POINTS {
         out.sort_by(|x, y| y.1.total_cmp(&x.1));
+        out.truncate(MAX_MANIFOLD_POINTS);
+    }
+    out
+}
+
+/// One point where a box touches the ground: world position on the box,
+/// the ground's normal there (pointing up, out of the ground, which is
+/// from B toward A with the box as A), and how deep it is along that
+/// normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundContact {
+    pub point: DVec3,
+    pub normal: DVec3,
+    pub depth: f64,
+}
+
+/// Every point where an oriented box touches a [`Heightfield`].
+///
+/// The box is A and the ground is B, so each normal points up out of the
+/// ground — the same convention as [`obb_contact_manifold`] with a floor
+/// box as B, and what the solver needs to push the box out rather than in.
+/// Unlike a box pair, each point carries its own normal: the ground under
+/// one corner need not face the same way as under another.
+///
+/// # Two kinds of point
+///
+/// * **Box corners below the surface.** Enough on its own for ground that
+///   is flat under the box, which is the case a resting crate is in: the
+///   four bottom corners are the same four points the box-on-floor
+///   manifold produces, with the same tolerance, so a crate rests and
+///   sleeps on a heightfield exactly as it did on the floor box.
+/// * **Ground samples poking up into the box.** A crest or a heap narrower
+///   than the box passes *between* its corners, and corners alone would let
+///   the box sink onto it until a corner reached the ground either side —
+///   a robot driving over the top of a rise would dip by centimetres. A
+///   sample is only added when it is deeper than every corner. On ground
+///   that is planar under the box, a sample's depth is a blend of the
+///   corners' depths and can never be deeper than all of them, so the extra
+///   points only appear where the corners would miss something. That keeps
+///   the point set steady on flat ground, and a steady set is what lets a
+///   body sleep (see [`obb_contact_manifold`]).
+///
+/// Returns at most [`MAX_MANIFOLD_POINTS`], keeping the deepest. Each point
+/// adds its own position correction in the solver, so more points than that
+/// over-push the box.
+pub fn obb_vs_heightfield(
+    pos: DVec3,
+    half: [f64; 3],
+    rot: Quat,
+    ground: &Heightfield,
+) -> Vec<GroundContact> {
+    /// The same tolerance as the box manifold, for the same reason: a corner
+    /// resting exactly on the surface must not drop in and out of the set.
+    const CONTACT_TOLERANCE: f64 = 1e-3;
+    /// How much deeper than every corner a ground sample must be before it
+    /// counts. Above float noise, so coplanar samples stay out.
+    const SAMPLE_MARGIN: f64 = 1e-3;
+
+    let axes = obb_axes(rot);
+    let h = [half[0].abs(), half[1].abs(), half[2].abs()];
+    let e = [axes[0] * h[0], axes[1] * h[1], axes[2] * h[2]];
+    let corners: [DVec3; 8] = std::array::from_fn(|k| {
+        let s = |bit: usize| if k & (1 << bit) == 0 { -1.0 } else { 1.0 };
+        pos + e[0] * s(0) + e[1] * s(1) + e[2] * s(2)
+    });
+
+    // Footprint and lowest point, for the cheap reject: ground that never
+    // rises to the bottom of the box cannot touch it.
+    let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    for c in &corners {
+        lo = lo.min(*c);
+        hi = hi.max(*c);
+    }
+    let (lo2, hi2) = (glam::DVec2::new(lo.x, lo.y), glam::DVec2::new(hi.x, hi.y));
+    if ground.max_in_rect(lo2, hi2) < lo.z - CONTACT_TOLERANCE {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut deepest_corner = f64::NEG_INFINITY;
+    for c in corners {
+        let p = glam::DVec2::new(c.x, c.y);
+        let n = ground.normal(p);
+        // Vertical gap scaled onto the normal: the distance to the plane
+        // of the triangle under the corner.
+        let depth = (ground.height(p) - c.z) * n.z;
+        deepest_corner = deepest_corner.max(depth);
+        if depth >= -CONTACT_TOLERANCE {
+            out.push(GroundContact { point: c, normal: n, depth: depth.max(0.0) });
+        }
+    }
+
+    // Ground samples inside the box. The box's lowest extent along a
+    // sample's normal is where that sample would have to be pushed back to.
+    let r = ground.samples_covering(lo2, hi2);
+    for j in r.min.1..=r.max.1 {
+        for i in r.min.0..=r.max.0 {
+            let xy = ground.sample_pos(i, j);
+            let v = DVec3::new(xy.x, xy.y, ground.sample(i, j));
+            let d = v - pos;
+            let inside = (0..3).all(|k| d.dot(axes[k]).abs() <= h[k] + CONTACT_TOLERANCE);
+            if !inside {
+                continue;
+            }
+            let n = ground.smooth_normal(xy, ground.spacing());
+            let support = pos.dot(n) - (0..3).map(|k| e[k].dot(n).abs()).sum::<f64>();
+            let depth = v.dot(n) - support;
+            if depth > deepest_corner.max(0.0) + SAMPLE_MARGIN {
+                // At the sample itself, just inside the box's bottom.
+                out.push(GroundContact { point: v, normal: n, depth });
+            }
+        }
+    }
+
+    if out.len() > MAX_MANIFOLD_POINTS {
+        out.sort_by(|x, y| y.depth.total_cmp(&x.depth));
         out.truncate(MAX_MANIFOLD_POINTS);
     }
     out
@@ -1071,5 +1190,93 @@ mod tests {
             0.01,
         );
         assert_eq!(m.len(), 1, "a steeply tilted box rests on an edge or corner, got {m:?}");
+    }
+
+    // ---- box vs heightfield ------------------------------------------------
+
+    fn level_ground() -> Heightfield {
+        Heightfield::from_fn(glam::DVec2::splat(-6.0), 0.5, (25, 25), |_| 0.0)
+    }
+
+    /// On level ground a heightfield must behave exactly like the floor box
+    /// it replaces: the same four corners, the same depths, straight up.
+    #[test]
+    fn a_box_resting_on_level_ground_matches_the_floor_box() {
+        let half = [0.5, 0.5, 0.5];
+        let pos = DVec3::new(0.3, -0.2, 0.49);
+        let hf = obb_vs_heightfield(pos, half, q(), &level_ground());
+        let fl = obb_contact_manifold(
+            pos,
+            half,
+            q(),
+            DVec3::new(0.0, 0.0, -0.5),
+            [12.0, 12.0, 0.5],
+            q(),
+            DVec3::Z,
+            0.01,
+        );
+        assert_eq!(hf.len(), 4, "{hf:?}");
+        assert_eq!(fl.len(), 4);
+        for c in &hf {
+            assert!((c.normal - DVec3::Z).length() < 1e-12);
+            assert!((c.depth - 0.01).abs() < 1e-9, "depth {}", c.depth);
+            assert!(
+                fl.iter().any(|(p, _)| p.distance(c.point) < 1e-9),
+                "{:?} is not one of the floor manifold's points",
+                c.point
+            );
+        }
+    }
+
+    /// The point count must hold steady as a resting box hovers by
+    /// microns, or it never sleeps — the property the box manifold has.
+    #[test]
+    fn a_hovering_box_keeps_a_steady_point_set_on_the_ground() {
+        let g = level_ground();
+        for z in [0.4995, 0.5, 0.5005, 0.5009] {
+            let m = obb_vs_heightfield(DVec3::new(0.1, 0.1, z), [0.5; 3], q(), &g);
+            assert_eq!(m.len(), 4, "at z = {z}: {m:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_in_the_air_touches_nothing() {
+        assert!(obb_vs_heightfield(DVec3::new(0.0, 0.0, 3.0), [0.5; 3], q(), &level_ground()).is_empty());
+    }
+
+    /// On a slope every normal is the slope's, not world up — that is what
+    /// lets friction hold a crate on a hill instead of the solver shoving it
+    /// sideways off it.
+    #[test]
+    fn on_a_slope_the_normals_are_the_slopes() {
+        let t = 10f64.to_radians().tan();
+        let g = Heightfield::from_fn(glam::DVec2::splat(-6.0), 0.5, (25, 25), |p| p.x * t);
+        let want = DVec3::new(-t, 0.0, 1.0).normalize();
+        // Seated on the slope: rotated to match it, centre half a box up
+        // the normal, and sunk a centimetre.
+        let rot = Quat::from_rotation_y(-(10f32.to_radians()));
+        let pos = DVec3::new(0.0, 0.0, 0.0) + want * 0.49;
+        let m = obb_vs_heightfield(pos, [0.5; 3], rot, &g);
+        assert_eq!(m.len(), 4, "{m:?}");
+        for c in &m {
+            assert!((c.normal - want).length() < 1e-9, "normal {:?}", c.normal);
+            assert!((c.depth - 0.01).abs() < 1e-4, "depth {}", c.depth);
+        }
+    }
+
+    /// A crest narrower than the box passes between its corners. It must
+    /// still hold the box up.
+    #[test]
+    fn a_bump_between_the_corners_is_felt() {
+        let mut g = level_ground();
+        // A 5 cm spike at the origin, under the middle of the box.
+        let (i, j) = (12, 12);
+        assert_eq!(g.sample_pos(i, j), glam::DVec2::ZERO);
+        g.set(i, j, 0.05);
+        let m = obb_vs_heightfield(DVec3::new(0.0, 0.0, 0.5), [0.5; 3], q(), &g);
+        let spike = m.iter().find(|c| c.point.distance(DVec3::new(0.0, 0.0, 0.05)) < 1e-9);
+        let spike = spike.unwrap_or_else(|| panic!("the spike is not a contact: {m:?}"));
+        assert!((spike.depth - 0.05).abs() < 1e-3, "spike depth {}", spike.depth);
+        assert!(m.len() <= MAX_MANIFOLD_POINTS);
     }
 }
