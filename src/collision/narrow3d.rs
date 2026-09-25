@@ -539,8 +539,15 @@ pub fn obb_vs_heightfield(
     /// resting exactly on the surface must not drop in and out of the set.
     const CONTACT_TOLERANCE: f64 = 1e-3;
     /// How much deeper than every corner a ground sample must be before it
-    /// counts. Above float noise, so coplanar samples stay out.
-    const SAMPLE_MARGIN: f64 = 1e-3;
+    /// counts: the solver's own penetration slop, not float noise.
+    ///
+    /// Ground that curves gently under a box puts the samples under its
+    /// middle a millimetre or two deeper than its corners. At 1 mm those
+    /// samples joined and left the point set as the box rocked, and a
+    /// walker standing idle on rolling ground rocked with them forever,
+    /// never sleeping and ratcheting slowly downhill. A real crest or heap
+    /// is centimetres; that is still felt.
+    const SAMPLE_MARGIN: f64 = crate::physics3d::solver::PENETRATION_SLOP;
 
     let axes = obb_axes(rot);
     let h = [half[0].abs(), half[1].abs(), half[2].abs()];
