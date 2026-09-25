@@ -153,8 +153,8 @@ pub enum StackState {
     Inserting,
     /// Standing still, closing the arms on the crate's sides.
     ///
-    /// The crate stays dynamic, resting where it lies, until the arms are
-    /// shut on it; only then is it cargo.
+    /// The crate is cargo from the moment the arms start closing, and the
+    /// pads push it centred and square between them as they close.
     Gripping,
     /// Setting the load down on the stack.
     ///
@@ -453,6 +453,10 @@ pub const APPROACH_CLEARANCE: f64 = 0.10;
 /// just the crate's width would catch a corner. Ten centimetres a side is
 /// five times that tolerance.
 pub const ARM_CLEARANCE: f64 = 0.10;
+
+/// How far the crate being fetched may move from where the route to it
+/// was planned before the route is planned again, in metres.
+const FETCH_REPLAN_SHIFT: f64 = 0.5;
 
 /// Continuous lateral-correction gain and speed bounds, shared by
 /// `Inserting` and `Lining` — both drive a load toward a target column
@@ -786,6 +790,23 @@ pub struct Carry {
     /// the machine's current facing every tick, so the crate turns with
     /// the machine rather than snapping to it.
     pub rot_offset: Quat,
+    /// Set while the arms are closing: where the crate really was when
+    /// they started. `offset` and `rot_offset` are then where the pads
+    /// put it — centred between them and square to them — and the crate
+    /// moves from the one to the other as the arms close. `None` once it
+    /// is held.
+    pub squaring: Option<Squaring>,
+}
+
+/// A crate part-way to square in a closing clamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Squaring {
+    /// Where the crate lay relative to the machine, as `Carry::offset`.
+    pub offset: DVec3,
+    /// How it lay, as `Carry::rot_offset`.
+    pub rot_offset: Quat,
+    /// How far closing has got, `0` open to `1` shut.
+    pub done: f64,
 }
 
 impl Carry {
@@ -827,6 +848,14 @@ pub struct StackTask {
     blacklist: HashMap<CrateId, f32>,
     /// Spots recently found unreachable, and how long is left on each.
     skipped_spots: HashMap<SpotId, f32>,
+    /// Where the crate being fetched was when the route to it was planned.
+    ///
+    /// A crate just dropped is still falling, bouncing and turning when it
+    /// is chosen. The route is re-planned from where it really is once it
+    /// has moved further than this, rather than walking to where it was.
+    fetch_at: Option<DVec3>,
+    /// Seconds spent at the crate waiting for it to come to rest.
+    rest_clock: f32,
     /// Seconds spent in [`StackState::Settling`].
     settle_clock: f32,
     /// The direction the cargo is held in, slewed rather than snapped.
@@ -891,6 +920,8 @@ impl StackTask {
             job: None,
             blacklist: HashMap::new(),
             skipped_spots: HashMap::new(),
+            fetch_at: None,
+            rest_clock: 0.0,
             settle_clock: 0.0,
             facing: DVec3::X,
             // Parked: mid-crate height, arms open.
@@ -1094,11 +1125,20 @@ pub fn carried_pose(agent_pos: DVec3, facing: DVec3, clamp: Clamp, carry: Carry,
         DVec3::X
     };
     let left = DVec3::new(-f.y, f.x, 0.0);
-    let pos = agent_pos + f * carry.offset.x + left * carry.offset.y;
+    // Part-way between where the crate lay and square in the clamp while
+    // the arms close on it; exactly the held pose after.
+    let (offset, rot_offset) = match carry.squaring {
+        Some(s) => {
+            let t = s.done.clamp(0.0, 1.0);
+            (s.offset.lerp(carry.offset, t), s.rot_offset.slerp(carry.rot_offset, t as f32))
+        }
+        None => (carry.offset, carry.rot_offset),
+    };
+    let pos = agent_pos + f * offset.x + left * offset.y;
     let yaw = f.y.atan2(f.x);
     CarryPose {
-        pos: DVec3::new(pos.x, pos.y, mast_base + clamp.height + carry.offset.z),
-        rot: Quat::from_rotation_z(yaw as f32) * carry.rot_offset,
+        pos: DVec3::new(pos.x, pos.y, mast_base + clamp.height + offset.z),
+        rot: Quat::from_rotation_z(yaw as f32) * rot_offset,
     }
 }
 
@@ -1411,6 +1451,8 @@ fn stack_tick<T: TileSource>(
             }
             task.target = Some(job.cargo);
             task.job = Some(job);
+            task.fetch_at = Some(next.pos);
+            task.rest_clock = 0.0;
             task.state = StackState::Fetching;
             StackAction::None
         }
@@ -1431,10 +1473,32 @@ fn stack_tick<T: TileSource>(
                 return StackAction::None;
             }
 
+            // The crate has moved since the route to it was planned — it
+            // was still falling or rolling when it was chosen, or something
+            // shoved it. Re-plan to the tile beside where it *is*; the
+            // approach face is re-chosen from the crate's actual pose when
+            // lining up.
+            if task.fetch_at.is_some_and(|at| plane.flatten(info.pos - at).length() > FETCH_REPLAN_SHIFT) {
+                let approach = approach_tile_at(plane, pos, info.pos, 1);
+                agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
+                plan_around(agent, plane, src, pos, &Default::default());
+                task.fetch_at = Some(info.pos);
+            }
+
             // Close enough, and on the ground rather than mid-air.
             let reach = plane.flatten(info.pos - pos).length();
             let grounded = super::grounded(agent, pos, ground);
             if reach <= task.tuning.pickup_reach && grounded {
+                // Not while it is still moving. Squaring up to a crate
+                // that is still settling picks the face it had a moment
+                // ago, and the arms close on it crooked. Wait for it to
+                // come to rest — up to `settle_timeout`, so a crate that
+                // never sleeps is still fetched.
+                if !info.sleeping && task.rest_clock < task.tuning.settle_timeout {
+                    task.rest_clock += dt;
+                    agent.stop();
+                    return StackAction::None;
+                }
                 // Stop, bring the grip to the crate's mid-height and open
                 // the arms. The crate stays dynamic and stays where it is:
                 // it is not picked up until the arms are shut on it.
@@ -1556,7 +1620,8 @@ fn stack_tick<T: TileSource>(
             );
             let remaining = creep_remaining(pos, task.facing, want);
 
-            // Hoisted: also used below for the lateral correction.
+            // Hoisted: also used below for the lateral correction and the
+            // pickup-edge `Carry::offset`.
             let f = task.facing.normalize_or_zero();
             let f = if f.length_squared() < 0.5 { DVec3::X } else { f };
             let left = DVec3::new(-f.y, f.x, 0.0);
@@ -1565,7 +1630,7 @@ fn stack_tick<T: TileSource>(
             // tick, not just once at `Engaging`'s `lined_up` latch — omni,
             // so a sideways component is a legal command here. `lat > 0`
             // means the crate sits to the machine's left (matches
-            // `Carry::offset.y = d.dot(left)` in `Gripping`), and commanding
+            // the pickup edge's `d.dot(left)` below), and commanding
             // `+left` moves the machine that way, toward the crate's
             // centreline.
             let lat = (info.pos - pos).dot(left);
@@ -1623,80 +1688,87 @@ fn stack_tick<T: TileSource>(
                 };
             }
 
-            // In position: the crate is between the arms. Close them.
+            // In position: the crate is between the arms. It becomes cargo
+            // now, and the arms close on it.
+            //
+            // Record its actual pose *relative to the machine*, in the
+            // facing frame — this is the whole carry model. The crate goes
+            // kinematic where it lies; nothing moves it this tick, and the
+            // caller stops the machine dead. Every later tick reproduces
+            // that rigid relationship from wherever the machine has moved
+            // to since.
+            //
+            // Except for one move, and that is the clamp's: closing pads
+            // centre the crate between them and turn it square to them. A
+            // crate lying a few degrees off the machine's heading, or a
+            // few centimetres off its centreline, is where it ends up in a
+            // forklift's tines; in a clamp it is pushed straight. So the
+            // held pose is centred and square, and `Gripping` moves the
+            // crate there from where it lay, in step with the arms.
+            let d = info.pos - pos;
+            let yaw = f.y.atan2(f.x) as f32;
+            let lay = DVec3::new(d.dot(f), d.dot(left), info.pos.z - (base + task.clamp.height));
+            // Level, not as it lay. A crate on a hillside is tilted by the
+            // slope, and the clamp is square to gravity. Keeping the tilt
+            // would carry it all the way to the stack and set it down on a
+            // corner.
+            let lay_rot = Quat::from_rotation_z(-yaw) * level(info.rot);
+            let mut carry = Carry {
+                id,
+                half_extents: info.half_extents,
+                offset: DVec3::new(lay.x, 0.0, lay.z),
+                rot_offset: lay_rot,
+                squaring: None,
+            };
+            carry.rot_offset = Quat::from_rotation_z(-carry.square_yaw() as f32) * lay_rot;
+            carry.squaring = Some(Squaring { offset: lay, rot_offset: lay_rot, done: 0.0 });
+            task.carry = Some(carry);
+            task.target = None;
             task.clamp.width_target = task.tuning.grip_width;
             task.lift_clock = 0.0;
             task.state = StackState::Gripping;
-            StackAction::Creep { velocity: DVec3::ZERO }
+            StackAction::Pickup { id }
         }
 
         StackState::Gripping => {
-            let Some(id) = task.target else {
+            let Some(mut carry) = task.carry else {
                 task.state = StackState::Idle;
                 return StackAction::None;
             };
-            let Some(info) = crates.iter().find(|c| c.id == id).copied() else {
-                task.abandon(agent);
-                return StackAction::None;
-            };
-            // The job may have gone from under us between ticks. Bail
-            // before the crate goes kinematic, or this path leaks a
-            // permanently kinematic crate with nowhere to take it.
-            let Some(job) = task.job else {
+            if !crates.iter().any(|c| c.id == carry.id) {
+                // Vanished mid-grip: nothing to hand back.
                 task.carry = None;
                 task.abandon(agent);
                 return StackAction::None;
-            };
+            }
 
             // Standing still while the arms close: a machine that drifts
             // while gripping shoves the crate with one pad before the
             // other arrives.
             task.lift_clock += dt;
             let shut = task.clamp.step(&task.tuning, dt);
+            // Squared up in step with the pads: half closed, half square.
+            let span = (task.tuning.open_width - task.tuning.grip_width).max(1e-9);
+            if let Some(sq) = carry.squaring.as_mut() {
+                sq.done = ((task.tuning.open_width - task.clamp.width) / span).clamp(0.0, 1.0);
+            }
+            task.carry = Some(carry);
+            let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
+
+            // The job may have gone from under us between ticks.
+            let Some(job) = task.job else {
+                return release_here(task, agent, pose);
+            };
             if !shut {
                 if task.lift_clock >= task.tuning.lift_timeout {
-                    task.blacklist_crate(id);
-                    task.abandon(agent);
-                    return StackAction::None;
+                    return release_here(task, agent, pose);
                 }
                 return StackAction::Creep { velocity: DVec3::ZERO };
             }
 
-            let f = task.facing.normalize_or_zero();
-            let f = if f.length_squared() < 0.5 { DVec3::X } else { f };
-            let left = DVec3::new(-f.y, f.x, 0.0);
-
-            // The arms are shut on it. *Now* it is cargo: it goes
-            // kinematic on this edge and not before, so it sits on the
-            // ground under gravity and under contacts right up to the
-            // moment the clamp takes its weight.
-            //
-            // Record its actual pose *relative to the machine*, in the
-            // facing frame — this is the whole carry model. The crate
-            // goes kinematic where it lies; nothing moves it this tick,
-            // and the caller stops the machine dead. There is no slide
-            // and no snap because there is nothing left to animate: the
-            // offset recorded here **is** where the crate already is, and
-            // every later tick reproduces that same rigid relationship
-            // from wherever the machine has moved to since.
-            let d = info.pos - pos;
-            let yaw = f.y.atan2(f.x) as f32;
-            task.carry = Some(Carry {
-                id,
-                half_extents: info.half_extents,
-                offset: DVec3::new(
-                    d.dot(f),
-                    d.dot(left),
-                    info.pos.z - (base + task.clamp.height),
-                ),
-                // Level, not as it lay. A crate on a hillside is tilted
-                // by the slope, and the clamp is square to gravity:
-                // closing the pads squares it up between them. Keeping
-                // the tilt would carry it all the way to the stack and set
-                // it down on a corner.
-                rot_offset: Quat::from_rotation_z(-yaw) * level(info.rot),
-            });
-            task.target = None;
+            // Shut: held, square and centred.
+            carry.squaring = None;
+            task.carry = Some(carry);
             task.final_approach = false;
             task.lift_clock = 0.0;
             // Step 3: lift a little, not to full height. Travelling with
@@ -1706,24 +1778,21 @@ fn stack_tick<T: TileSource>(
             task.clamp.target = task.clamp.height + task.tuning.place_clearance;
             task.state = StackState::Lifting;
 
-            // Plan the haul *before* committing to the lift, and give the
-            // crate straight back if there is nowhere to take it. The
-            // return value used to be dropped here, so a failed plan left
-            // the agent holding a crate until `stuck()` fired a second
-            // later.
+            // Plan the haul before lifting, and put the crate straight back
+            // down if there is nowhere to take it — no spot reachable at
+            // all.
             let approach =
                 approach_tile_at(plane, pos, board.column(job.spot, plane, ground), 1);
             agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
             if !plan_around(agent, plane, src, pos, &board.blocked_tiles())
                 && !retarget(task, agent, board, plane, ground, src, crates, pos)
             {
-                task.carry = None;
-                task.blacklist_crate(id);
-                task.abandon(agent);
-                return StackAction::None;
+                task.blacklist_crate(carry.id);
+                return release_here(task, agent, pose);
             }
-
-            StackAction::Pickup { id }
+            // `retarget` leaves the task `Hauling`; this one lifts first.
+            task.state = StackState::Lifting;
+            StackAction::Creep { velocity: DVec3::ZERO }
         }
 
         StackState::Lifting => {
@@ -2654,6 +2723,7 @@ mod tests {
             half_extents: [0.5; 3],
             offset: DVec3::new(1.2, 0.0, -0.003),
             rot_offset: Quat::IDENTITY,
+            squaring: None,
         };
         let (top_z, base) = (1.43, -0.2);
         let clamp = Clamp { height: place_grip_height(top_z, carry, base, t), ..parked(t) };
@@ -2686,6 +2756,7 @@ mod tests {
             half_extents: [0.5, 0.5, 0.5],
             offset: DVec3::new(0.0, 0.0, -0.01),
             rot_offset: Quat::IDENTITY,
+            squaring: None,
         };
         let top_z = 1.0;
         let mast_base = 0.0;
@@ -2914,6 +2985,7 @@ mod tests {
                 crate_pos.z - (0.0 + clamp.height),
             ),
             rot_offset: Quat::from_rotation_z(-yaw_a) * crate_rot,
+            squaring: None,
         };
 
         let agent_b = DVec3::new(-3.0, 4.0, 0.25);
@@ -3014,6 +3086,7 @@ mod tests {
             half_extents: [0.5; 3],
             offset: DVec3::new(1.25, 0.0, crate_pos.z - (base + clamp.height)),
             rot_offset: Quat::IDENTITY,
+            squaring: None,
         };
         let held = carried_pose(agent, DVec3::X, clamp, carry, base);
         assert!((held.pos - crate_pos).length() < 1e-12, "pickup moved the crate to {:?}", held.pos);
@@ -3101,6 +3174,7 @@ mod tests {
             half_extents: [0.5; 3],
             offset: DVec3::ZERO,
             rot_offset: Quat::IDENTITY,
+            squaring: None,
         });
         let obs = task.obstacles(&board, &crates);
         assert_eq!(obs.len(), 1, "{obs:?}");
@@ -3159,5 +3233,42 @@ mod tests {
         // The skips expire, so a cleared spot is used again.
         task.tick_blacklist(task.tuning.spot_skip_time + 0.1);
         assert!(!task.spot_skipped(SpotId(0)));
+    }
+
+    /// Closing the clamp pushes a crooked, off-centre crate square and
+    /// centred between the pads — gradually, in step with the arms, not in
+    /// one snap.
+    #[test]
+    fn closing_the_clamp_squares_the_crate_up_in_step() {
+        let clamp = Clamp { height: 0.5, target: 0.5, width: 1.2, width_target: 1.0 };
+        // Lying 8 degrees off the machine's heading and 4 cm to its left.
+        let lay_rot = Quat::from_rotation_z(8f32.to_radians());
+        let lay = DVec3::new(1.26, 0.04, 0.0);
+        let mut carry = Carry {
+            id: CrateId(1),
+            half_extents: [0.5; 3],
+            offset: DVec3::new(lay.x, 0.0, lay.z),
+            rot_offset: lay_rot,
+            squaring: None,
+        };
+        carry.rot_offset = Quat::from_rotation_z(-carry.square_yaw() as f32) * lay_rot;
+        assert!(carry.square_yaw().abs() < 1e-6, "the held pose is not square");
+        let at = |done: f64| {
+            let c = Carry { squaring: Some(Squaring { offset: lay, rot_offset: lay_rot, done }), ..carry };
+            carried_pose(DVec3::ZERO, DVec3::X, clamp, c, 0.0)
+        };
+        let yaw = |p: CarryPose| {
+            let x = p.rot * glam::Vec3::X;
+            x.y.atan2(x.x).to_degrees()
+        };
+        // Open: exactly where it lay.
+        assert!((at(0.0).pos - (lay + DVec3::new(0.0, 0.0, 0.5))).length() < 1e-9);
+        assert!((yaw(at(0.0)) - 8.0).abs() < 1e-3);
+        // Half closed: half way.
+        assert!((at(0.5).pos.y - 0.02).abs() < 1e-9);
+        assert!((yaw(at(0.5)) - 4.0).abs() < 1e-2);
+        // Shut: centred and square.
+        assert!(at(1.0).pos.y.abs() < 1e-9);
+        assert!(yaw(at(1.0)).abs() < 1e-3);
     }
 }
