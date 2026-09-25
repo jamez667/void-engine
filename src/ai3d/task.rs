@@ -821,7 +821,7 @@ impl Carry {
     /// reduced into `(-pi/4, pi/4]`, it is the small correction that
     /// squares the crate to whatever is already stacked.
     pub fn square_yaw(&self) -> f64 {
-        let d = (self.rot_offset * glam::Vec3::X).as_dvec3();
+        let d = face_axis(self.rot_offset);
         let yaw = d.y.atan2(d.x);
         let a = yaw.rem_euclid(std::f64::consts::FRAC_PI_2);
         if a > std::f64::consts::FRAC_PI_4 {
@@ -2340,6 +2340,24 @@ fn stack_tick<T: TileSource>(
     }
 }
 
+/// The direction one of a box's side faces looks, flattened onto the
+/// ground: whichever of its three axes is nearest horizontal.
+///
+/// Not simply its local X. A crate can lie on any face, and on its side
+/// its X points up — flattened, that is nothing, and squaring up to it
+/// squared up to an arbitrary direction. Measured: crates dropped on their
+/// sides were approached at an angle and carried up to 40 degrees crooked
+/// in the clamp, while every upright one was square.
+fn face_axis(rot: Quat) -> DVec3 {
+    let axis = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z]
+        .map(|a| (rot * a).as_dvec3())
+        .into_iter()
+        .min_by(|a, b| a.z.abs().total_cmp(&b.z.abs()))
+        .unwrap_or(DVec3::X);
+    let flat = DVec3::new(axis.x, axis.y, 0.0).normalize_or_zero();
+    if flat.length_squared() < 0.5 { DVec3::X } else { flat }
+}
+
 /// `rot` with its tilt taken out: whichever of the box's axes is nearest
 /// vertical is turned to point straight up (or down) by the smallest
 /// rotation that does it. The box keeps its heading and which face is on
@@ -2480,9 +2498,7 @@ pub fn approach_pose(
     // up skew — and then snapped straight as it became cargo, which
     // reads as the box magically squaring itself in the clamp. A machine
     // lines up with its load.
-    let fx = (crate_rot * glam::Vec3::X).as_dvec3();
-    let face_x = DVec3::new(fx.x, fx.y, 0.0).normalize_or_zero();
-    let face_x = if face_x.length_squared() < 0.5 { DVec3::X } else { face_x };
+    let face_x = face_axis(crate_rot);
     let face_y = DVec3::new(-face_x.y, face_x.x, 0.0);
 
     // Whichever of the four is most directly toward the approach.
@@ -3270,5 +3286,29 @@ mod tests {
         // Shut: centred and square.
         assert!(at(1.0).pos.y.abs() < 1e-9);
         assert!(yaw(at(1.0)).abs() < 1e-3);
+    }
+
+    /// A crate lying on its side is squared up to like an upright one:
+    /// by the faces it actually has facing sideways.
+    #[test]
+    fn a_crate_on_its_side_is_approached_and_held_square() {
+        // On its side (local X straight up), turned 20 degrees about up.
+        let rot = Quat::from_rotation_z(20f32.to_radians()) * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        assert!((rot * glam::Vec3::X).z > 0.99, "the fixture is not on its side");
+        let (_, into) = approach_pose(DVec3::ZERO, rot, DVec3::new(-3.0, -0.4, 0.0), 2.0);
+        let yaw = into.y.atan2(into.x).to_degrees().rem_euclid(90.0);
+        assert!((yaw - 20.0).abs() < 1e-3, "approached at {yaw} degrees, not square to a face");
+
+        // Gripped a few degrees off: squaring cancels exactly that.
+        let facing_yaw = 20f32.to_radians() + 0.05;
+        let lay = Quat::from_rotation_z(-facing_yaw) * level(rot);
+        let carry = Carry {
+            id: CrateId(1),
+            half_extents: [0.5; 3],
+            offset: DVec3::ZERO,
+            rot_offset: lay,
+            squaring: None,
+        };
+        assert!((carry.square_yaw() + 0.05).abs() < 1e-4, "residual {}", carry.square_yaw());
     }
 }
