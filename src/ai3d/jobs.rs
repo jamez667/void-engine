@@ -12,9 +12,10 @@
 
 use std::collections::HashSet;
 
-use glam::{DVec3, Quat};
+use glam::{DVec2, DVec3, Quat};
 
 use super::nav::NavPlane;
+use crate::terrain::Heightfield;
 use super::task::{CrateId, CrateInfo, StackTuning};
 
 /// A storage spot's identity. Mirrors [`CrateId`]: not an index, so a
@@ -79,12 +80,39 @@ impl JobBoard {
         self.spots.iter().map(|s| s.capacity).max().unwrap_or(0)
     }
 
-    /// World-space centre of a spot's tile — the one spot-to-world
-    /// conversion, so every caller goes through it rather than
-    /// reimplementing `tile_center`.
-    pub fn column(&self, id: SpotId, plane: NavPlane) -> DVec3 {
+    /// World-space centre of a spot's tile, on the ground — the one
+    /// spot-to-world conversion, so every caller goes through it rather
+    /// than reimplementing `tile_center`.
+    pub fn column(&self, id: SpotId, plane: NavPlane, ground: &Heightfield) -> DVec3 {
         let tile = self.spot(id).map_or((0, 0), |s| s.tile);
-        plane.tile_center(tile.0, tile.1)
+        plane.tile_center(tile.0, tile.1, ground)
+    }
+
+    /// The same, in XY only, for the planar questions that do not care
+    /// how high the ground is.
+    fn column_xy(&self, id: SpotId, plane: NavPlane) -> DVec2 {
+        let tile = self.spot(id).map_or((0, 0), |s| s.tile);
+        plane.tile_xy(tile.0, tile.1)
+    }
+
+    /// Flatten a round pad under every spot, `pad_radius` across, easing
+    /// back into the land around it over `falloff`.
+    ///
+    /// A stack is only as level as what it stands on. A crate set down on
+    /// a slope rests tilted, the next one lands on a tilted face, and the
+    /// tower leans more with every layer until it goes over — so a site is
+    /// levelled before anything is built on it, the way a real one is. Each
+    /// pad settles at the mean height of the ground it replaces, so as
+    /// much is cut as is filled.
+    ///
+    /// Call it when a spot is set up. Re-running it over a pad that is
+    /// already level changes nothing.
+    pub fn level_spots(&self, plane: NavPlane, ground: &mut Heightfield, pad_radius: f64, falloff: f64) {
+        for i in 0..self.spots.len() as u32 {
+            let c = self.column_xy(SpotId(i), plane);
+            let level = ground.mean_in_disc(c, pad_radius);
+            ground.level_disc(c, pad_radius, level, falloff);
+        }
     }
 
     /// The layer height, taken from whatever crates exist.
@@ -110,14 +138,20 @@ impl JobBoard {
     ///
     /// The base layer is found by height alone, not by position, and only
     /// among crates this task actually *placed*. A loose crate lying on
-    /// the floor sits at exactly the base layer's height, so height alone
+    /// the ground sits at exactly the base layer's height, so height alone
     /// would count scrap in the yard as a tower — measured once as three
     /// crates on the ground coming back as two, with the mast raised to
     /// place a third layer on top of nothing.
+    ///
+    /// "Resting on the ground" is measured against the ground **under that
+    /// crate**, and every layer above against the base crate's own
+    /// measured height. Nothing here assumes the ground is level — only
+    /// that each crate is sitting on what is below it.
     pub fn chain<'a>(
         &self,
         id: SpotId,
         plane: NavPlane,
+        ground: &Heightfield,
         crates: &'a [CrateInfo],
         tuning: StackTuning,
     ) -> Vec<&'a CrateInfo> {
@@ -125,14 +159,16 @@ impl JobBoard {
         let Some(spot) = self.spot(id) else { return out };
         let Some(h) = Self::layer_height(crates) else { return out };
         let placed = self.placed(id);
-        let tile_center = plane.tile_center(spot.tile.0, spot.tile.1);
+        let centre = plane.tile_xy(spot.tile.0, spot.tile.1);
+        let tile_center = DVec3::new(centre.x, centre.y, 0.0);
 
         let base = crates
             .iter()
             .filter(|c| {
+                let floor = ground.height(DVec2::new(c.pos.x, c.pos.y));
                 !c.carried_by_other
                     && placed.contains(&c.id)
-                    && (c.pos.z - (plane.floor_z + h * 0.5)).abs() <= tuning.settle_z_tolerance
+                    && (c.pos.z - (floor + h * 0.5)).abs() <= tuning.settle_z_tolerance
             })
             .min_by(|a, b| {
                 let da = plane.flatten(a.pos - tile_center).length();
@@ -145,7 +181,7 @@ impl JobBoard {
 
         let mut n = 1u32;
         while n < spot.capacity {
-            let expect = plane.floor_z + n as f64 * h + h * 0.5;
+            let expect = base.pos.z + n as f64 * h;
             let found = crates.iter().find(|c| {
                 !c.carried_by_other
                     && placed.contains(&c.id)
@@ -164,8 +200,15 @@ impl JobBoard {
     }
 
     /// How many layers are standing on `id`.
-    pub fn standing(&self, id: SpotId, plane: NavPlane, crates: &[CrateInfo], tuning: StackTuning) -> u32 {
-        self.chain(id, plane, crates, tuning).len() as u32
+    pub fn standing(
+        &self,
+        id: SpotId,
+        plane: NavPlane,
+        ground: &Heightfield,
+        crates: &[CrateInfo],
+        tuning: StackTuning,
+    ) -> u32 {
+        self.chain(id, plane, ground, crates, tuning).len() as u32
     }
 
     /// The topmost crate standing on `id`, used to aim the next drop so
@@ -175,10 +218,11 @@ impl JobBoard {
         &self,
         id: SpotId,
         plane: NavPlane,
+        ground: &Heightfield,
         crates: &'a [CrateInfo],
         tuning: StackTuning,
     ) -> Option<&'a CrateInfo> {
-        self.chain(id, plane, crates, tuning).last().copied()
+        self.chain(id, plane, ground, crates, tuning).last().copied()
     }
 
     /// Where the next crate on `id` actually goes: the live block, never a
@@ -189,8 +233,8 @@ impl JobBoard {
     /// second layer off the first the moment the base has moved. If a
     /// crate is already standing, the target is *that crate's* xy, its top
     /// face z (`pos.z + half_extents[2]`), and its rotation — the tower is
-    /// built on itself. Otherwise the target is the tile centre at floor
-    /// height, via [`JobBoard::column`].
+    /// built on itself. Otherwise the target is the tile centre on the
+    /// ground, via [`JobBoard::column`].
     ///
     /// Deliberately not driven by a layer count: a count says how many
     /// crates are stacked, not where the top face actually sits, and it is
@@ -199,15 +243,16 @@ impl JobBoard {
         &self,
         id: SpotId,
         plane: NavPlane,
+        ground: &Heightfield,
         crates: &[CrateInfo],
         tuning: StackTuning,
     ) -> (DVec3, Quat) {
-        match self.top_placed(id, plane, crates, tuning) {
+        match self.top_placed(id, plane, ground, crates, tuning) {
             Some(k) => (
                 DVec3::new(k.pos.x, k.pos.y, k.pos.z + k.half_extents[2].abs()),
                 k.rot,
             ),
-            None => (self.column(id, plane), Quat::IDENTITY),
+            None => (self.column(id, plane, ground), Quat::IDENTITY),
         }
     }
 
@@ -215,23 +260,36 @@ impl JobBoard {
     /// a stack that fell mid-job reads as room again before the next
     /// [`JobBoard::prune`] — the task does not have to wait for its own
     /// bookkeeping to notice.
-    pub fn has_room(&self, id: SpotId, plane: NavPlane, crates: &[CrateInfo], tuning: StackTuning) -> bool {
+    pub fn has_room(
+        &self,
+        id: SpotId,
+        plane: NavPlane,
+        ground: &Heightfield,
+        crates: &[CrateInfo],
+        tuning: StackTuning,
+    ) -> bool {
         let Some(spot) = self.spot(id) else { return false };
-        self.standing(id, plane, crates, tuning) < spot.capacity
+        self.standing(id, plane, ground, crates, tuning) < spot.capacity
     }
 
     /// Total crates standing across every spot.
-    pub fn total_standing(&self, plane: NavPlane, crates: &[CrateInfo], tuning: StackTuning) -> u32 {
+    pub fn total_standing(
+        &self,
+        plane: NavPlane,
+        ground: &Heightfield,
+        crates: &[CrateInfo],
+        tuning: StackTuning,
+    ) -> u32 {
         (0..self.spots.len() as u32)
-            .map(|i| self.standing(SpotId(i), plane, crates, tuning))
+            .map(|i| self.standing(SpotId(i), plane, ground, crates, tuning))
             .sum()
     }
 
     /// Whether `pos` is over any spot's tile, planar.
     pub fn in_any_column(&self, plane: NavPlane, pos: DVec3, tuning: StackTuning) -> bool {
         (0..self.spots.len() as u32).any(|i| {
-            let column = self.column(SpotId(i), plane);
-            plane.flatten(pos - column).length() <= tuning.settle_xy_tolerance
+            let column = self.column_xy(SpotId(i), plane);
+            DVec2::new(pos.x, pos.y).distance(column) <= tuning.settle_xy_tolerance
         })
     }
 
@@ -250,13 +308,14 @@ impl JobBoard {
     pub fn next_job(
         &self,
         plane: NavPlane,
+        ground: &Heightfield,
         from: DVec3,
         crates: &[CrateInfo],
         tuning: StackTuning,
         excluded: impl Fn(CrateId) -> bool,
     ) -> Option<Job> {
         let spot_idx = (0..self.spots.len() as u32)
-            .find(|&i| self.has_room(SpotId(i), plane, crates, tuning))?;
+            .find(|&i| self.has_room(SpotId(i), plane, ground, crates, tuning))?;
         let spot = SpotId(spot_idx);
 
         let already_placed: HashSet<CrateId> = self.placed.iter().flatten().copied().collect();
@@ -316,12 +375,109 @@ impl JobBoard {
     /// collapses are still caught in the meantime — [`JobBoard::has_room`]
     /// and [`JobBoard::standing`] measure positions fresh every tick, so a
     /// stack that falls reads as having room before `prune` ever runs.
-    pub fn prune(&mut self, plane: NavPlane, crates: &[CrateInfo], tuning: StackTuning) {
+    pub fn prune(&mut self, plane: NavPlane, ground: &Heightfield, crates: &[CrateInfo], tuning: StackTuning) {
         for i in 0..self.spots.len() {
             let id = SpotId(i as u32);
             let keep: HashSet<CrateId> =
-                self.chain(id, plane, crates, tuning).iter().map(|c| c.id).collect();
+                self.chain(id, plane, ground, crates, tuning).iter().map(|c| c.id).collect();
             self.placed[i].retain(|c| keep.contains(c));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai3d::steer::WalkTuning3D;
+
+    fn plane() -> NavPlane {
+        NavPlane::new((15, 15), 1.5)
+    }
+
+    fn tuning() -> StackTuning {
+        StackTuning::for_agent_and_crate([0.5, 0.5, 0.35], [0.5; 3], 1.5, 3, WalkTuning3D::default())
+    }
+
+    /// Ground sloping 8 degrees toward +x, with a raised bump, so no two
+    /// places stand at the same height.
+    fn rough() -> Heightfield {
+        let t = 8f64.to_radians().tan();
+        Heightfield::from_fn(DVec2::splat(-12.0), 0.5, (49, 49), |q| {
+            q.x * t + 0.4 * (-(q - DVec2::new(-3.0, 4.0)).length_squared() / 4.0).exp()
+        })
+    }
+
+    fn crate_at(id: u32, pos: DVec3) -> CrateInfo {
+        CrateInfo {
+            id: CrateId(id),
+            pos,
+            rot: Quat::IDENTITY,
+            half_extents: [0.5; 3],
+            carried_by_other: false,
+            sleeping: true,
+        }
+    }
+
+    /// A levelled pad is flat across its whole radius, whatever the land
+    /// under it was doing, and the land well outside is left alone.
+    #[test]
+    fn levelling_the_spots_leaves_a_flat_pad_under_each() {
+        let p = plane();
+        let mut g = rough();
+        let board = JobBoard::new(vec![
+            Spot { tile: (3, 2), capacity: 3 },
+            Spot { tile: (11, 9), capacity: 3 },
+        ]);
+        let far = DVec2::new(10.0, -10.0);
+        let far_before = g.height(far);
+        board.level_spots(p, &mut g, 1.0, 1.0);
+        for i in 0..2 {
+            let c = board.column_xy(SpotId(i), p);
+            let level = g.height(c);
+            for d in [DVec2::new(0.7, 0.0), DVec2::new(0.0, -0.7), DVec2::new(-0.5, 0.5)] {
+                assert!((g.height(c + d) - level).abs() < 1e-9, "spot {i} not flat at {d}");
+            }
+            assert!(g.slope_deg(c, 0.5) < 1e-6, "spot {i} still sloped");
+        }
+        assert_eq!(g.height(far), far_before, "levelling reached land far from any spot");
+    }
+
+    /// A tower built on a pad well above zero is still a tower: the base
+    /// is found against the ground under it, each layer against the base.
+    #[test]
+    fn a_stack_on_raised_ground_is_counted() {
+        let p = plane();
+        let t = tuning();
+        let mut g = rough();
+        let mut board = JobBoard::new(vec![Spot { tile: (3, 2), capacity: 3 }]);
+        board.level_spots(p, &mut g, 1.0, 1.0);
+        let col = board.column(SpotId(0), p, &g);
+        assert!(col.z.abs() > 0.3, "the pad should not be at zero, got {}", col.z);
+
+        // Bedded in by a few millimetres each, the way the solver leaves
+        // them.
+        let crates = [
+            crate_at(1, col + DVec3::new(0.01, 0.0, 0.497)),
+            crate_at(2, col + DVec3::new(0.02, -0.01, 1.494)),
+            crate_at(3, col + DVec3::new(0.02, -0.01, 2.49)),
+        ];
+        for c in &crates {
+            board.record_placed(SpotId(0), c.id);
+        }
+        assert_eq!(board.standing(SpotId(0), p, &g, &crates, t), 3);
+        let (top, _) = board.place_target(SpotId(0), p, &g, &crates, t);
+        assert!((top.z - (crates[2].pos.z + 0.5)).abs() < 1e-12);
+    }
+
+    /// An empty spot's target is its tile centre on the ground, which is
+    /// what the first layer is set down onto.
+    #[test]
+    fn an_empty_spot_is_targeted_on_the_ground() {
+        let p = plane();
+        let g = rough();
+        let board = JobBoard::new(vec![Spot { tile: (5, 6), capacity: 2 }]);
+        let (target, rot) = board.place_target(SpotId(0), p, &g, &[], tuning());
+        assert_eq!(rot, Quat::IDENTITY);
+        assert_eq!(target.z, g.height(DVec2::new(target.x, target.y)));
     }
 }

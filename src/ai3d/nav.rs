@@ -1,10 +1,10 @@
-//! Pinning a 2D tile grid onto a horizontal slice of 3D space, and
-//! planning routes across it.
+//! Pinning a 2D tile grid across the ground of a 3D world, and planning
+//! routes over it.
 //!
 //! # Why the planner stays two-dimensional
 //!
 //! A walking agent has two degrees of freedom, not three. Its height is
-//! decided by gravity and the floor contact, never by the planner, so
+//! decided by gravity and the ground contact, never by the planner, so
 //! searching Z would search a dimension the agent cannot choose. The
 //! 3D-ness of a walking agent lives entirely in [`NavPlane`], which is
 //! the projection between the tile grid and the world.
@@ -33,8 +33,14 @@ use std::collections::HashSet;
 use glam::{DVec2, DVec3};
 
 use crate::pathfind::{self, TileSource};
+use crate::terrain::Heightfield;
 
-/// How a 2D tile grid is pinned onto a horizontal slice of 3D space.
+/// How a 2D tile grid is laid across the ground.
+///
+/// The plane is the grid's layout in XY only. Heights come from a
+/// [`Heightfield`] passed alongside it wherever a world position is
+/// produced, so the ground can be uneven — and can change under the
+/// agent — without the plan going stale.
 ///
 /// # The grid convention, and the trap in it
 ///
@@ -56,26 +62,33 @@ pub struct NavPlane {
     pub dims: (u32, u32),
     /// Edge length of one tile, in metres.
     pub tile_size_m: f32,
-    /// World Z of the walkable surface — the floor's *top* face, which is
-    /// where an agent's feet sit, not the centre of the floor body.
-    pub floor_z: f64,
 }
 
 impl NavPlane {
-    pub fn new(dims: (u32, u32), tile_size_m: f32, floor_z: f64) -> Self {
-        Self { dims, tile_size_m, floor_z }
+    pub fn new(dims: (u32, u32), tile_size_m: f32) -> Self {
+        Self { dims, tile_size_m }
     }
 
-    /// World-space centre of a tile, on the plane.
-    pub fn tile_center(&self, col: i32, row: i32) -> DVec3 {
-        let p = crate::tile_collide::tile_center_default(
+    /// World XY of a tile's centre.
+    pub fn tile_xy(&self, col: i32, row: i32) -> DVec2 {
+        crate::tile_collide::tile_center_default(
             col,
             row,
             self.dims.0,
             self.dims.1,
             self.tile_size_m,
-        );
-        DVec3::new(p.x, p.y, self.floor_z)
+        )
+    }
+
+    /// World-space centre of a tile, standing on `ground`.
+    ///
+    /// The grid is flat and the world is not: the plane only says where a
+    /// tile is across the ground, and the height comes from the ground
+    /// itself. There used to be a single `floor_z` here, which is what
+    /// kept every agent on one level floor.
+    pub fn tile_center(&self, col: i32, row: i32, ground: &Heightfield) -> DVec3 {
+        let p = self.tile_xy(col, row);
+        DVec3::new(p.x, p.y, ground.height(p))
     }
 
     /// Which tile a world position is over.
@@ -166,7 +179,7 @@ impl NavPlane {
                     // dropped for the same reason `pos_to_tile` ignores
                     // it: a crate stacked two metres up still occupies
                     // the ground the agent would walk through.
-                    let centre = self.tile_center(c, r);
+                    let centre = self.tile_xy(c, r);
                     let dx = centre.x - o.pos.x;
                     let dy = centre.y - o.pos.y;
                     if dx * dx + dy * dy <= reach * reach {
@@ -197,9 +210,9 @@ impl NavPath {
         self.waypoints.get(self.cursor).copied()
     }
 
-    /// Where that tile is in the world.
-    pub fn next_world(&self) -> Option<DVec3> {
-        self.peek_world(0)
+    /// Where that tile is in the world, on `ground`.
+    pub fn next_world(&self, ground: &Heightfield) -> Option<DVec3> {
+        self.peek_world(0, ground)
     }
 
     /// Where the waypoint `ahead` places further along the route is.
@@ -208,10 +221,10 @@ impl NavPath {
     /// what lets a caller tell "this waypoint is in front of me" from
     /// "this waypoint is behind me and I should skip it" — a distance
     /// test alone cannot, because both look the same from far away.
-    pub fn peek_world(&self, ahead: usize) -> Option<DVec3> {
+    pub fn peek_world(&self, ahead: usize, ground: &Heightfield) -> Option<DVec3> {
         self.waypoints
             .get(self.cursor + ahead)
-            .map(|&(c, r)| self.plane.tile_center(c, r))
+            .map(|&(c, r)| self.plane.tile_center(c, r, ground))
     }
 
     /// Whether the next waypoint is the last one.
@@ -274,7 +287,19 @@ mod tests {
     /// A non-square grid on purpose: a square one hides a swapped
     /// col/row, and a symmetric one hides a flipped row axis.
     fn plane() -> NavPlane {
-        NavPlane::new((8, 5), 2.0, 0.5)
+        NavPlane::new((8, 5), 2.0)
+    }
+
+    /// Level ground under the whole grid, raised off zero so a mapping
+    /// that dropped the height would show.
+    fn ground() -> Heightfield {
+        Heightfield::flat(DVec2::splat(-10.0), DVec2::splat(10.0), 0.5)
+    }
+
+    /// Ground rising steadily toward +x and falling toward +y, so every
+    /// tile stands at a different height.
+    fn slope() -> Heightfield {
+        Heightfield::from_fn(DVec2::splat(-10.0), 0.5, (41, 41), |q| 0.2 * q.x - 0.1 * q.y + 1.0)
     }
 
     /// An open floor, so pathing tests exercise the mapping rather than
@@ -312,7 +337,7 @@ mod tests {
         let p = plane();
         for col in 0..8 {
             for row in 0..5 {
-                let world = p.tile_center(col, row);
+                let world = p.tile_center(col, row, &ground());
                 assert_eq!(
                     p.pos_to_tile(world),
                     (col, row),
@@ -331,12 +356,24 @@ mod tests {
     fn the_nav_plane_agrees_with_the_2d_tile_helpers() {
         let p = plane();
         for (col, row) in [(0, 0), (7, 4), (3, 2), (5, 1)] {
-            let got = p.tile_center(col, row);
+            let got = p.tile_center(col, row, &ground());
             let want = crate::tile_collide::tile_center_default(
                 col, row, p.dims.0, p.dims.1, p.tile_size_m,
             );
             assert_eq!((got.x, got.y), (want.x, want.y), "tile ({col},{row})");
-            assert_eq!(got.z, p.floor_z, "a waypoint must sit on the floor plane");
+            assert_eq!(p.tile_xy(col, row), want);
+        }
+    }
+
+    /// A tile's centre stands on the ground at that tile, not on some
+    /// shared floor height.
+    #[test]
+    fn a_tile_centre_stands_on_the_ground_under_it() {
+        let p = plane();
+        let g = slope();
+        for (col, row) in [(0, 0), (7, 4), (3, 2), (5, 1)] {
+            let got = p.tile_center(col, row, &g);
+            assert_eq!(got.z, g.height(DVec2::new(got.x, got.y)), "tile ({col},{row})");
         }
     }
 
@@ -347,8 +384,8 @@ mod tests {
     #[test]
     fn increasing_row_walks_toward_negative_y() {
         let p = plane();
-        let top = p.tile_center(2, 0);
-        let bottom = p.tile_center(2, 4);
+        let top = p.tile_center(2, 0, &ground());
+        let bottom = p.tile_center(2, 4, &ground());
         assert!(
             bottom.y < top.y,
             "row 4 should be south of row 0, got y {} then {}",
@@ -356,7 +393,7 @@ mod tests {
             bottom.y,
         );
         // And columns run the ordinary way.
-        assert!(p.tile_center(7, 2).x > p.tile_center(0, 2).x);
+        assert!(p.tile_center(7, 2, &ground()).x > p.tile_center(0, 2, &ground()).x);
     }
 
     /// Z is not part of the question. An agent's centre sits a half-height
@@ -365,7 +402,7 @@ mod tests {
     #[test]
     fn the_tile_lookup_ignores_height() {
         let p = plane();
-        let on_floor = p.tile_center(3, 1);
+        let on_floor = p.tile_center(3, 1, &ground());
         for dz in [0.0, 0.9, 5.0, -3.0] {
             let lifted = on_floor + DVec3::new(0.0, 0.0, dz);
             assert_eq!(p.pos_to_tile(lifted), (3, 1), "height {dz} changed the tile");
@@ -381,8 +418,8 @@ mod tests {
         let path = plan_path(
             p,
             &OpenFloor(8, 5),
-            p.tile_center(0, 0),
-            p.tile_center(3, 0),
+            p.tile_center(0, 0, &ground()),
+            p.tile_center(3, 0, &ground()),
             &HashSet::new(),
         )
         .expect("an open floor is always walkable");
@@ -392,16 +429,19 @@ mod tests {
         assert!(!path.is_complete());
     }
 
-    /// Every waypoint sits on the floor plane however high the query
-    /// position was, or an airborne agent plans a route through the air.
+    /// Every waypoint sits on the ground however high the query position
+    /// was, or an airborne agent plans a route through the air.
     #[test]
     fn waypoints_sit_on_the_floor_whatever_height_was_asked_about() {
         let p = plane();
-        let high = p.tile_center(0, 0) + DVec3::new(0.0, 0.0, 12.0);
-        let path = plan_path(p, &OpenFloor(8, 5), high, p.tile_center(4, 3), &HashSet::new())
+        let high = p.tile_center(0, 0, &ground()) + DVec3::new(0.0, 0.0, 12.0);
+        let path = plan_path(p, &OpenFloor(8, 5), high, p.tile_center(4, 3, &ground()), &HashSet::new())
             .expect("route exists");
-        for (c, r) in &path.waypoints {
-            assert_eq!(p.tile_center(*c, *r).z, p.floor_z);
+        let g = slope();
+        for (i, (c, r)) in path.waypoints.iter().enumerate() {
+            let w = path.peek_world(i, &g).expect("in range");
+            assert_eq!(w, p.tile_center(*c, *r, &g));
+            assert_eq!(w.z, g.height(DVec2::new(w.x, w.y)));
         }
     }
 
@@ -414,8 +454,8 @@ mod tests {
             plan_path(
                 p,
                 &WalledFloor,
-                p.tile_center(0, 0),
-                p.tile_center(7, 0),
+                p.tile_center(0, 0, &ground()),
+                p.tile_center(7, 0, &ground()),
                 &HashSet::new(),
             )
             .is_none(),
@@ -430,12 +470,12 @@ mod tests {
     fn transient_obstacles_divert_the_route() {
         let p = plane();
         let open = OpenFloor(8, 5);
-        let direct = plan_path(p, &open, p.tile_center(0, 0), p.tile_center(2, 0), &HashSet::new())
+        let direct = plan_path(p, &open, p.tile_center(0, 0, &ground()), p.tile_center(2, 0, &ground()), &HashSet::new())
             .expect("route exists");
         assert!(direct.waypoints.contains(&(1, 0)));
 
         let blocked: HashSet<(i32, i32)> = [(1, 0)].into_iter().collect();
-        let around = plan_path(p, &open, p.tile_center(0, 0), p.tile_center(2, 0), &blocked)
+        let around = plan_path(p, &open, p.tile_center(0, 0, &ground()), p.tile_center(2, 0, &ground()), &blocked)
             .expect("there is a way around");
         assert!(
             !around.waypoints.contains(&(1, 0)),
@@ -452,8 +492,8 @@ mod tests {
         let mut path = plan_path(
             p,
             &OpenFloor(8, 5),
-            p.tile_center(0, 0),
-            p.tile_center(2, 0),
+            p.tile_center(0, 0, &ground()),
+            p.tile_center(2, 0, &ground()),
             &HashSet::new(),
         )
         .expect("route exists");
@@ -475,8 +515,8 @@ mod tests {
         let mut path = plan_path(
             p,
             &OpenFloor(8, 5),
-            p.tile_center(0, 0),
-            p.tile_center(3, 0),
+            p.tile_center(0, 0, &ground()),
+            p.tile_center(3, 0, &ground()),
             &HashSet::new(),
         )
         .expect("route exists");
@@ -495,7 +535,7 @@ mod tests {
     #[test]
     fn an_obstacle_blocks_the_tile_it_stands_on() {
         let p = plane();
-        let at = p.tile_center(3, 2);
+        let at = p.tile_center(3, 2, &ground());
         let cells = p.blocked_cells_from(&[Obstacle::new(at, 0.3)], 0.0);
         assert!(
             cells.contains(&(3, 2)),
@@ -513,7 +553,7 @@ mod tests {
     #[test]
     fn a_small_obstacle_does_not_wall_off_its_neighbours() {
         let p = plane();
-        let at = p.tile_center(3, 2);
+        let at = p.tile_center(3, 2, &ground());
         let cells = p.blocked_cells_from(&[Obstacle::new(at, 0.3)], 0.0);
         assert_eq!(
             cells.len(),
@@ -530,7 +570,7 @@ mod tests {
     #[test]
     fn the_agent_radius_widens_what_is_blocked() {
         let p = plane();
-        let at = p.tile_center(3, 2);
+        let at = p.tile_center(3, 2, &ground());
         let narrow = p.blocked_cells_from(&[Obstacle::new(at, 0.3)], 0.0);
         let wide = p.blocked_cells_from(&[Obstacle::new(at, 0.3)], 2.0);
         assert!(
@@ -554,7 +594,7 @@ mod tests {
     #[test]
     fn the_blocked_region_is_a_disc_not_a_square() {
         let p = plane();
-        let at = p.tile_center(4, 2);
+        let at = p.tile_center(4, 2, &ground());
         // Reach past the edge-adjacent tiles but not past the diagonal
         // ones: 2.0 m clears a neighbour centre, 2.83 m would be needed
         // for a corner.
@@ -575,7 +615,7 @@ mod tests {
     #[test]
     fn cells_outside_the_grid_are_not_reported() {
         let p = plane();
-        let corner = p.tile_center(0, 0);
+        let corner = p.tile_center(0, 0, &ground());
         let cells = p.blocked_cells_from(&[Obstacle::new(corner, 4.0)], 0.0);
         assert!(!cells.is_empty(), "an obstacle on the corner blocks something");
         for &(c, r) in &cells {
@@ -593,10 +633,10 @@ mod tests {
     /// `extra_blocked` is ever dropped on the way through.
     #[test]
     fn a_planned_route_detours_around_an_obstacle() {
-        let p = NavPlane::new((8, 5), 2.0, 0.5);
+        let p = NavPlane::new((8, 5), 2.0);
         let src = OpenFloor(8, 5);
-        let start = p.tile_center(0, 2);
-        let goal = p.tile_center(7, 2);
+        let start = p.tile_center(0, 2, &ground());
+        let goal = p.tile_center(7, 2, &ground());
 
         let clear = plan_path(p, &src, start, goal, &HashSet::new())
             .expect("an open floor has a route");
@@ -607,7 +647,7 @@ mod tests {
         );
 
         // A crate squarely in the middle of that straight line.
-        let blocked = p.blocked_cells_from(&[Obstacle::new(p.tile_center(4, 2), 0.5)], 0.5);
+        let blocked = p.blocked_cells_from(&[Obstacle::new(p.tile_center(4, 2, &ground()), 0.5)], 0.5);
         let detour = plan_path(p, &src, start, goal, &blocked)
             .expect("there is room to walk round one crate");
 

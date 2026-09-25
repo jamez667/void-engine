@@ -147,7 +147,7 @@ mod tests {
     fn setting_a_goal_clears_the_previous_route() {
         let mut a = Agent3D::new(WalkTuning3D::default());
         a.path = Some(NavPath {
-            plane: super::super::nav::NavPlane::new((4, 4), 1.0, 0.0),
+            plane: super::super::nav::NavPlane::new((4, 4), 1.0),
             waypoints: vec![(1, 1), (2, 2)],
             cursor: 0,
         });

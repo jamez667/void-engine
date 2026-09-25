@@ -49,6 +49,7 @@ use glam::DVec3;
 use crate::components::{Transform3D, Velocity3D};
 use crate::pathfind::TileSource;
 use crate::physics3d::body::{self, RigidBody};
+use crate::terrain::Heightfield;
 
 pub use agent::{Agent3D, AgentState, PROGRESS_EPSILON, STALL_TIMEOUT};
 pub use jobs::{Job, JobBoard, Spot, SpotId};
@@ -57,7 +58,8 @@ pub use steer::{
     desired_speed, steering_force, steering_force_avoiding, WalkTuning3D,
 };
 pub use task::{
-    drive_stacker, fork_height_for_layer, CarryPose, CrateId, CrateInfo, Forks, StackAction,
+    along_ground, drive_stacker, fork_height_for_layer, mast_base, CarryPose, CrateId, CrateInfo, Forks,
+    StackAction, GROUND_FOOTPRINT,
     StackState, StackTask, StackTuning, FORK_REACH, FORK_THICKNESS,
 };
 
@@ -79,6 +81,7 @@ pub fn drive_agent(
     body: &mut RigidBody,
     transform: &Transform3D,
     velocity: &mut Velocity3D,
+    ground: &Heightfield,
     dt: f32,
 ) -> DVec3 {
     // A static or kinematic body cannot be pushed, and its `inv_mass` is
@@ -86,6 +89,9 @@ pub fn drive_agent(
     if !body.kind.is_dynamic() {
         return DVec3::ZERO;
     }
+
+    // Read before `path` borrows the agent; acted on below.
+    let on_ground = grounded(agent, transform.pos, ground);
 
     let Some(path) = agent.path.as_mut() else {
         // No route: nothing to do, and deliberately no `wake()`. See the
@@ -100,9 +106,10 @@ pub fn drive_agent(
     let pos = transform.pos;
 
     // An airborne agent has no traction. Steering one would let it fly to
-    // its goal, and would also apply a force the floor is not there to
-    // react against.
-    if (pos.z - plane.floor_z).abs() > agent.tuning.ground_tolerance {
+    // its goal, and would also apply a force the ground is not there to
+    // react against. Measured against the ground **under the agent**:
+    // on a hill, "how high above the floor" has no single answer.
+    if !on_ground {
         return DVec3::ZERO;
     }
 
@@ -111,7 +118,7 @@ pub fn drive_agent(
     // in a single tick, and stopping after one leaves it turning back
     // toward a tile it has passed.
     while !path.on_final_leg() {
-        let Some(next) = path.next_world() else { break };
+        let Some(next) = path.next_world(ground) else { break };
         // The test is planar. An agent's centre rides a half-height above
         // the floor, so a 3D distance to a waypoint it is standing
         // directly on never falls below the acceptance radius, and the
@@ -134,7 +141,7 @@ pub fn drive_agent(
         // waypoint toward the next one is the direction of travel; if the
         // agent has already gone further along it than this waypoint is,
         // the waypoint is behind and there is nothing to walk back for.
-        let Some(after) = path.peek_world(1) else { break };
+        let Some(after) = path.peek_world(1, ground) else { break };
         let leg = plane.flatten(after - next);
         if leg.length_squared() > 0.0 && plane.flatten(pos - next).dot(leg) > 0.0 {
             path.advance();
@@ -143,7 +150,7 @@ pub fn drive_agent(
         break;
     }
 
-    let Some(target) = path.next_world() else {
+    let Some(target) = path.next_world(ground) else {
         agent.state = AgentState::Arrived;
         agent.reset_progress();
         return DVec3::ZERO;
@@ -262,6 +269,13 @@ pub fn replan<T: TileSource>(
     }
 }
 
+/// Whether an agent is standing on the ground rather than in the air:
+/// its centre within [`WalkTuning3D::ground_tolerance`] of the ground
+/// directly beneath it.
+pub fn grounded(agent: &Agent3D, pos: DVec3, ground: &Heightfield) -> bool {
+    (pos.z - ground.height(glam::DVec2::new(pos.x, pos.y))).abs() <= agent.tuning.ground_tolerance
+}
+
 /// An agent's mass in kilograms.
 ///
 /// `inv_mass` is clamped to at least `1.0 / MIN_MASS` for every dynamic
@@ -280,7 +294,12 @@ mod tests {
 
     /// A floor plane and an open grid, matching `crates3d`'s scale.
     fn plane() -> NavPlane {
-        NavPlane::new((9, 7), 2.0, 0.0)
+        NavPlane::new((9, 7), 2.0)
+    }
+
+    /// Level ground at z = 0 under the whole grid and well past it.
+    fn ground() -> Heightfield {
+        Heightfield::flat(glam::DVec2::splat(-12.0), glam::DVec2::splat(12.0), 0.0)
     }
 
     struct OpenFloor;
@@ -293,13 +312,14 @@ mod tests {
         }
     }
 
-    /// A world with one agent and a static floor, stepped through the
-    /// real physics sequence — the same shape a game's tick has.
+    /// A world with one agent standing on a heightfield, stepped through
+    /// the real physics sequence — the same shape a game's tick has.
     struct World {
         bodies: Vec<RigidBody>,
         transforms: Vec<Transform3D>,
         velocities: Vec<Velocity3D>,
         half: [f64; 3],
+        ground: Heightfield,
     }
 
     /// A short, wide agent: half-width 0.5 m, half-height 0.25 m.
@@ -332,16 +352,14 @@ mod tests {
             });
             Self {
                 bodies: vec![agent, floor],
-                transforms: vec![
-                    Transform3D::at(start),
-                    Transform3D::at(DVec3::new(0.0, 0.0, -0.5)),
-                ],
+                transforms: vec![Transform3D::at(start), Transform3D::at(DVec3::ZERO)],
                 velocities: vec![Velocity3D::default(), Velocity3D::default()],
                 half,
+                ground: ground(),
             }
         }
 
-        /// An agent standing on a floor whose top face is at `floor_z`.
+        /// An agent standing on level ground at z = 0.
         fn new(start: DVec3) -> Self {
             Self::with_shape(start, AGENT_MASS, [AGENT_HW, AGENT_HW, AGENT_HH])
         }
@@ -360,6 +378,7 @@ mod tests {
                     &mut body[0],
                     &self.transforms[0],
                     &mut self.velocities[0],
+                    &self.ground,
                     dt,
                 )
             };
@@ -389,38 +408,23 @@ mod tests {
                 .collect()
         }
 
-        /// The agent-vs-floor contact, built the way `crates3d` builds
-        /// its own: dynamic body first, full manifold.
+        /// The agent-vs-ground contacts, built the way a game builds
+        /// them: the agent as A, so every normal points up out of the
+        /// ground.
         fn contacts(&self) -> Vec<physics3d::Contact> {
-            let floor_half = [12.0, 12.0, 0.5];
-            let hit = crate::collision::narrow3d::obb_vs_obb(
+            crate::collision::narrow3d::obb_vs_heightfield(
                 self.transforms[0].pos,
                 self.half,
                 self.transforms[0].rot,
-                self.transforms[1].pos,
-                floor_half,
-                self.transforms[1].rot,
-            );
-            let Some((normal, penetration)) = hit else {
-                return Vec::new();
-            };
-            crate::collision::narrow3d::obb_contact_manifold(
-                self.transforms[0].pos,
-                self.half,
-                self.transforms[0].rot,
-                self.transforms[1].pos,
-                floor_half,
-                self.transforms[1].rot,
-                normal,
-                penetration,
+                &self.ground,
             )
             .into_iter()
-            .map(|(point, depth)| physics3d::Contact {
+            .map(|c| physics3d::Contact {
                 a: 0,
                 b: 1,
-                normal,
-                penetration: depth,
-                point,
+                normal: c.normal,
+                penetration: c.depth,
+                point: c.point,
             })
             .collect()
         }
@@ -428,7 +432,7 @@ mod tests {
 
     /// Where an agent's centre sits when resting on the plane.
     fn standing_at(p: NavPlane, col: i32, row: i32) -> DVec3 {
-        p.tile_center(col, row) + DVec3::new(0.0, 0.0, AGENT_HH)
+        p.tile_center(col, row, &ground()) + DVec3::new(0.0, 0.0, AGENT_HH)
     }
 
     /// Tuning sized for the harness agent, rather than the generic
@@ -443,7 +447,7 @@ mod tests {
     fn an_agent_walks_across_the_floor_to_its_goal() {
         let p = plane();
         let start = standing_at(p, 1, 3);
-        let goal = p.tile_center(7, 3);
+        let goal = p.tile_center(7, 3, &ground());
 
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
@@ -473,7 +477,7 @@ mod tests {
     fn an_arrived_agent_does_not_jitter() {
         let p = plane();
         let start = standing_at(p, 2, 3);
-        let goal = p.tile_center(5, 3);
+        let goal = p.tile_center(5, 3, &ground());
 
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
@@ -510,7 +514,7 @@ mod tests {
     fn an_arrived_agent_falls_asleep() {
         let p = plane();
         let start = standing_at(p, 3, 3);
-        let goal = p.tile_center(5, 3);
+        let goal = p.tile_center(5, 3, &ground());
 
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
@@ -534,7 +538,7 @@ mod tests {
     fn a_walking_agent_is_never_put_to_sleep() {
         let p = plane();
         let start = standing_at(p, 0, 3);
-        let goal = p.tile_center(8, 3);
+        let goal = p.tile_center(8, 3, &ground());
 
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
@@ -560,7 +564,7 @@ mod tests {
     fn an_agent_does_not_tip_over_while_walking() {
         let p = plane();
         let start = standing_at(p, 1, 3);
-        let goal = p.tile_center(7, 3);
+        let goal = p.tile_center(7, 3, &ground());
 
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
@@ -600,7 +604,7 @@ mod tests {
         let start = standing_at(p, 1, 3);
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(7, 3));
+        a.set_goal(p.tile_center(7, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
 
         // Straight from `drive_agent`, with no physics in between, so
@@ -611,6 +615,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
 
@@ -629,7 +634,7 @@ mod tests {
         let start = standing_at(p, 1, 3);
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(7, 3));
+        a.set_goal(p.tile_center(7, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
 
         let before = w.transforms[0].clone();
@@ -638,6 +643,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
 
@@ -661,6 +667,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
 
@@ -675,7 +682,7 @@ mod tests {
         let p = plane();
         let start = standing_at(p, 1, 3);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(7, 3));
+        a.set_goal(p.tile_center(7, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
 
         // Well above the floor, past `ground_tolerance`.
@@ -686,6 +693,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
         assert_eq!(force, DVec3::ZERO, "an agent in mid-air cannot walk");
@@ -699,7 +707,7 @@ mod tests {
         let start = standing_at(p, 1, 3);
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(7, 3));
+        a.set_goal(p.tile_center(7, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
 
         w.bodies[0] = RigidBody::static_body();
@@ -708,6 +716,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
         assert_eq!(force, DVec3::ZERO);
@@ -732,7 +741,7 @@ mod tests {
         let p = plane();
         let start = standing_at(p, 1, 3);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(7, 3));
+        a.set_goal(p.tile_center(7, 3, &ground()));
 
         assert!(!replan(&mut a, p, &Sealed, start, &HashSet::new()));
         assert_eq!(a.state, AgentState::Blocked);
@@ -744,6 +753,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
         assert_eq!(force, DVec3::ZERO, "a blocked agent should not push");
@@ -756,7 +766,7 @@ mod tests {
         let p = plane();
         let start = standing_at(p, 4, 3);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(4, 3));
+        a.set_goal(p.tile_center(4, 3, &ground()));
 
         assert!(replan(&mut a, p, &OpenFloor, start, &HashSet::new()));
         assert_eq!(a.state, AgentState::Arrived);
@@ -771,7 +781,7 @@ mod tests {
         let start = standing_at(p, 4, 3);
         let mut w = World::new(start);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(8, 3));
+        a.set_goal(p.tile_center(8, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
 
         // Pin the agent in place: it keeps steering, but never moves.
@@ -781,6 +791,7 @@ mod tests {
                 &mut w.bodies[0],
                 &w.transforms[0],
                 &mut w.velocities[0],
+                &w.ground,
                 1.0 / 60.0,
             );
             assert!(force.length() > 0.0, "a blocked agent should keep pushing");
@@ -802,7 +813,7 @@ mod tests {
         let p = plane();
         let start = standing_at(p, 0, 3);
         let mut a = Agent3D::new(tuning());
-        a.set_goal(p.tile_center(8, 3));
+        a.set_goal(p.tile_center(8, 3, &ground()));
         replan(&mut a, p, &OpenFloor, start, &HashSet::new());
         let before = a.path.as_ref().unwrap().cursor;
 
@@ -813,6 +824,7 @@ mod tests {
             &mut w.bodies[0],
             &w.transforms[0],
             &mut w.velocities[0],
+            &w.ground,
             1.0 / 60.0,
         );
 
@@ -826,7 +838,7 @@ mod tests {
             after >= before + 4,
             "cursor only moved {before} -> {after}; it should skip every passed waypoint",
         );
-        let target = path.next_world().expect("still walking");
+        let target = path.next_world(&ground()).expect("still walking");
         assert!(
             target.x > w.transforms[0].pos.x,
             "the new target at x={:.2} is behind the agent at x={:.2}",

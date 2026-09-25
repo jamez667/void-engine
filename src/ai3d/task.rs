@@ -54,11 +54,12 @@
 
 use std::collections::HashMap;
 
-use glam::{DVec3, Quat};
+use glam::{DVec2, DVec3, Quat};
 
 use crate::components::Transform3D;
 use crate::pathfind::TileSource;
 use crate::physics3d::solver::RESTITUTION_THRESHOLD;
+use crate::terrain::Heightfield;
 
 use super::agent::{Agent3D, AgentState};
 use super::jobs::{Job, JobBoard};
@@ -428,10 +429,11 @@ const LATERAL_MAX: f64 = 0.30; // m/s
 /// transition.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Forks {
-    /// Height of the tine *top* faces above the floor plane, in metres.
+    /// Height of the tine *top* faces above the mast base — the ground
+    /// directly under the machine — in metres.
     ///
     /// That is the surface a crate rests on, so a carried crate's centre
-    /// sits at `floor_z + height + carry.offset.z`.
+    /// sits at `mast_base + height + carry.offset.z` (see [`mast_base`]).
     pub height: f64,
     /// Where the mast is driving to. Nothing writes [`Forks::height`]
     /// directly; it slews toward this at [`StackTuning::lift_rate`].
@@ -469,16 +471,43 @@ impl Forks {
 }
 
 /// The mast height that puts a crate's centre at layer `layer`'s drop
-/// height — the tine top, which is the crate's bottom face.
+/// height — the tine top, which is the crate's bottom face — for a machine
+/// standing on the same level as the stack's base.
 ///
 /// No longer used by the task's placement (kept: re-exported and tested).
-pub fn fork_height_for_layer(
-    plane: NavPlane,
-    layer: u32,
-    crate_half_z: f64,
-    tuning: StackTuning,
-) -> f64 {
-    drop_height_for_layer(plane, layer, crate_half_z, tuning) - plane.floor_z - crate_half_z.abs()
+pub fn fork_height_for_layer(layer: u32, crate_half_z: f64, tuning: StackTuning) -> f64 {
+    drop_height_for_layer(0.0, layer, crate_half_z, tuning) - crate_half_z.abs()
+}
+
+/// Where the mast stands: the height of the ground directly under the
+/// machine's centre.
+///
+/// Every fork height is measured from here, so the forks — and the load on
+/// them — ride up and down hills with the machine. It is the *ground* under
+/// the machine and not the machine's own z for the reason [`carried_pose`]
+/// gives: the body is shoved about by its contacts, and the load must not
+/// be.
+pub fn mast_base(ground: &Heightfield, agent_pos: DVec3) -> f64 {
+    ground.height(DVec2::new(agent_pos.x, agent_pos.y))
+}
+
+/// How far a machine may sample the ground around its centre when judging
+/// which way is up: roughly its own half-width, so one bump under a single
+/// track does not read as the whole machine tipping.
+pub const GROUND_FOOTPRINT: f64 = 0.5;
+
+/// Whether the machine has tipped past what a carry can survive.
+///
+/// Measured against the **ground's** up, not the world's. A machine
+/// standing square on a hillside is tilted relative to world up by the
+/// slope and not tipped at all, and measuring against world up had it
+/// dumping its load on every hill.
+fn tipped(agent_transform: &Transform3D, ground: &Heightfield, tuning: StackTuning) -> bool {
+    let pos = agent_transform.pos;
+    let up = (agent_transform.rot * glam::Vec3::Z).as_dvec3();
+    let ground_up = ground.smooth_normal(DVec2::new(pos.x, pos.y), GROUND_FOOTPRINT);
+    let tilt = up.dot(ground_up).clamp(-1.0, 1.0).acos().to_degrees();
+    tilt > tuning.max_carry_tilt_deg
 }
 
 /// How fast a crate is pushed down as it is released.
@@ -848,11 +877,11 @@ impl StackTask {
     /// exactly the one-tick lag that was measured at 5-10 cm/tick while
     /// hauling: the crate trailed the machine by one physics step because
     /// its pose was fixed before that step ran.
-    pub fn carried_pose(&self, agent_pos: DVec3, floor_z: f64) -> Option<(CrateId, CarryPose)> {
+    pub fn carried_pose(&self, agent_pos: DVec3, ground: &Heightfield) -> Option<(CrateId, CarryPose)> {
         let carry = self.carry?;
         Some((
             carry.id,
-            carried_pose(agent_pos, self.facing, self.forks, carry, floor_z),
+            carried_pose(agent_pos, self.facing, self.forks, carry, mast_base(ground, agent_pos)),
         ))
     }
 
@@ -934,9 +963,14 @@ impl StackTask {
 /// the agent deliberately — it is a box pushed by a centre-of-mass force —
 /// so its orientation is whatever the contact solver last left it at, and
 /// deriving "forward" from it points the cargo in an arbitrary direction.
-/// The height comes from the **mast and the floor**, never from the
-/// agent's own z. An agent bounced twenty millimetres by a contact under
-/// its tracks must not bounce a crate two metres overhead with it.
+/// The height comes from the **mast and the ground under the machine**
+/// (`mast_base`), never from the agent's own z. An agent bounced twenty
+/// millimetres by a contact under its tracks must not bounce a crate two
+/// metres overhead with it.
+///
+/// The load stays level on a slope. A real mast tilts back to hold its
+/// load; this one holds it square to gravity outright, because a crate is
+/// set down square or it lands on a corner (below).
 ///
 /// # Why this squares up before the drop
 ///
@@ -952,7 +986,7 @@ impl StackTask {
 /// load square before the release, not because the release itself
 /// corrects it. See [`Carry::square_yaw`] and where it is used to twist
 /// the approach heading during `Lining`.
-pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry, floor_z: f64) -> CarryPose {
+pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry, mast_base: f64) -> CarryPose {
     let f = if facing.length_squared() > 1e-12 {
         DVec3::new(facing.x, facing.y, 0.0).normalize_or_zero()
     } else {
@@ -962,7 +996,7 @@ pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry,
     let pos = agent_pos + f * carry.offset.x + left * carry.offset.y;
     let yaw = f.y.atan2(f.x);
     CarryPose {
-        pos: DVec3::new(pos.x, pos.y, floor_z + forks.height + carry.offset.z),
+        pos: DVec3::new(pos.x, pos.y, mast_base + forks.height + carry.offset.z),
         rot: Quat::from_rotation_z(yaw as f32) * carry.rot_offset,
     }
 }
@@ -970,19 +1004,20 @@ pub fn carried_pose(agent_pos: DVec3, facing: DVec3, forks: Forks, carry: Carry,
 /// The mast height that releases the carried crate `tuning.drop_clearance`
 /// above the measured top face at `top_z`.
 ///
-/// The carried crate's bottom sits at `floor_z + forks.height +
+/// The carried crate's bottom sits at `mast_base + forks.height +
 /// carry.offset.z − half_z` (see [`carried_pose`]). `carry.offset.z` was
 /// recorded at pickup with the crate a few millimetres *sunk* into the
-/// floor — the solver's own penetration slop — so aiming the tine top at
+/// ground — the solver's own penetration slop — so aiming the tine top at
 /// the top face directly would release the new crate about a centimetre
 /// *inside* the one below it. Solving for the mast height that keeps
 /// `drop_clearance` above the **measured** top face, rather than a
 /// nominal one, cancels that sink out.
-pub fn place_fork_height(top_z: f64, carry: Carry, floor_z: f64, tuning: StackTuning) -> f64 {
-    (top_z - floor_z) - (carry.offset.z - carry.half_extents[2].abs()) + tuning.drop_clearance
+pub fn place_fork_height(top_z: f64, carry: Carry, mast_base: f64, tuning: StackTuning) -> f64 {
+    (top_z - mast_base) - (carry.offset.z - carry.half_extents[2].abs()) + tuning.drop_clearance
 }
 
-/// The height a crate's centre must be released from to make layer `n`.
+/// The height a crate's centre must be released from to make layer `n` of
+/// a stack whose base stands on ground at `base_z`.
 ///
 /// Derived from the nominal crate height and the layer index, **not**
 /// from the measured top of the pile. A crate that settled two
@@ -995,13 +1030,13 @@ pub fn place_fork_height(top_z: f64, carry: Carry, floor_z: f64, tuning: StackTu
 ///
 /// No longer used by the task's placement (kept: re-exported and tested).
 pub fn drop_height_for_layer(
-    plane: NavPlane,
+    base_z: f64,
     layer: u32,
     crate_half_z: f64,
     tuning: StackTuning,
 ) -> f64 {
     let h = crate_half_z.abs() * 2.0;
-    plane.floor_z + layer as f64 * h + crate_half_z.abs() + tuning.drop_clearance
+    base_z + layer as f64 * h + crate_half_z.abs() + tuning.drop_clearance
 }
 
 /// Advance the stacking behaviour by one tick.
@@ -1023,11 +1058,55 @@ pub fn drop_height_for_layer(
 /// — see that method's docs. A carried crate is excluded from contacts,
 /// so its slot in the broadphase lagging a tick behind is harmless; only
 /// writing its *pose* early is not.
+///
+/// # On a slope
+///
+/// Every [`StackAction::Creep`] comes back already laid along the ground
+/// under the machine: the horizontal velocity the manoeuvre asked for,
+/// plus whatever vertical component keeps it on the surface. A caller
+/// sets the **whole** vector. Setting only the horizontal part, as a
+/// level floor allowed, drives a machine on a hillside into the slope or
+/// off it every tick and leaves the contact solver to sort it out.
+#[allow(clippy::too_many_arguments)] // one tick's whole world, passed in by the caller
 pub fn drive_stacker<T: TileSource>(
     task: &mut StackTask,
     agent: &mut Agent3D,
     agent_transform: &Transform3D,
     plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    board: &mut JobBoard,
+    crates: &[CrateInfo],
+    dt: f32,
+) -> StackAction {
+    let action = stack_tick(task, agent, agent_transform, plane, ground, src, board, crates, dt);
+    match action {
+        StackAction::Creep { velocity } => {
+            let p = agent_transform.pos;
+            let n = ground.smooth_normal(DVec2::new(p.x, p.y), GROUND_FOOTPRINT);
+            StackAction::Creep { velocity: along_ground(velocity, n) }
+        }
+        other => other,
+    }
+}
+
+/// A horizontal velocity, tilted onto the ground whose normal is `n` so
+/// that moving along it neither digs in nor lifts off. The horizontal part
+/// is kept exactly — that is what a manoeuvre measured and asked for.
+pub fn along_ground(v: DVec3, n: DVec3) -> DVec3 {
+    if n.z <= 1e-6 {
+        return DVec3::new(v.x, v.y, 0.0);
+    }
+    DVec3::new(v.x, v.y, -(n.x * v.x + n.y * v.y) / n.z)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stack_tick<T: TileSource>(
+    task: &mut StackTask,
+    agent: &mut Agent3D,
+    agent_transform: &Transform3D,
+    plane: NavPlane,
+    ground: &Heightfield,
     src: &T,
     board: &mut JobBoard,
     crates: &[CrateInfo],
@@ -1036,6 +1115,9 @@ pub fn drive_stacker<T: TileSource>(
     task.tick_blacklist(dt);
 
     let pos = agent_transform.pos;
+    // The ground under the machine, which every fork height is measured
+    // from. Read once per tick: the machine does not move inside it.
+    let base = mast_base(ground, pos);
 
     // Keep the facing filtered rather than snapped. A 4-connected route
     // turns square corners, and snapping the hold direction swings the
@@ -1101,7 +1183,7 @@ pub fn drive_stacker<T: TileSource>(
     )
     .then(|| task.job.map(|j| j.spot))
     .flatten()
-    .map(|spot| board.place_target(spot, plane, crates, task.tuning))
+    .map(|spot| board.place_target(spot, plane, ground, crates, task.tuning))
     .filter(|(p, _)| plane.flatten(*p - pos).length() <= task.tuning.place_reach)
     // One path for both arms: `place_target` already falls back to the
     // column (at `Quat::IDENTITY`) when nothing is stacked yet, so bare
@@ -1129,7 +1211,7 @@ pub fn drive_stacker<T: TileSource>(
             agent
                 .path
                 .as_ref()
-                .and_then(|p| p.next_world())
+                .and_then(|p| p.next_world(ground))
                 .map(|w| plane.flatten(w - pos))
         })
         .filter(|v| v.length_squared() > 1e-6)
@@ -1171,8 +1253,8 @@ pub fn drive_stacker<T: TileSource>(
 
     match task.state {
         StackState::Idle => {
-            board.prune(plane, crates, task.tuning);
-            let Some(job) = board.next_job(plane, pos, crates, task.tuning, |id| task.blacklisted(id)) else {
+            board.prune(plane, ground, crates, task.tuning);
+            let Some(job) = board.next_job(plane, ground, pos, crates, task.tuning, |id| task.blacklisted(id)) else {
                 return StackAction::NoJob;
             };
             let Some(next) = crates.iter().find(|c| c.id == job.cargo) else {
@@ -1194,7 +1276,7 @@ pub fn drive_stacker<T: TileSource>(
             // is an explicit approach leg after the walk, not a different
             // walk goal.
             let approach = approach_tile_at(plane, pos, next.pos, 1);
-            agent.set_goal(plane.tile_center(approach.0, approach.1));
+            agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
             // **Fetching ignores the ring.** A loose crate can easily be
             // lying inside it — the agent drops them nearby as it works —
             // and routing around a blocked ring to reach a crate *inside*
@@ -1230,9 +1312,9 @@ pub fn drive_stacker<T: TileSource>(
                 return StackAction::None;
             }
 
-            // Close enough, and on the floor rather than mid-air.
+            // Close enough, and on the ground rather than mid-air.
             let reach = plane.flatten(info.pos - pos).length();
-            let grounded = (pos.z - plane.floor_z).abs() <= agent.tuning.ground_tolerance;
+            let grounded = super::grounded(agent, pos, ground);
             if reach <= task.tuning.pickup_reach && grounded {
                 // Stop and put the forks down. The crate stays dynamic
                 // and stays where it is: it is not picked up until the
@@ -1242,13 +1324,12 @@ pub fn drive_stacker<T: TileSource>(
                 // raise tines to box height", the step that used to not
                 // exist at all: the forks always went to floor rest
                 // height regardless of where the crate was. For a crate
-                // resting on the floor this is 0 (tines flush with the
-                // floor surface, bottoms 6 cm under it); there is no
+                // resting on the ground this puts the tines flush with the
+                // ground under it (bottoms 6 cm into it); there is no
                 // pallet gap here, and that is accepted — pallet slots
                 // are a future item, not this one.
                 agent.stop();
-                task.forks.target =
-                    (info.pos.z - info.half_extents[2].abs() - plane.floor_z).max(0.0);
+                task.forks.target = fork_target_for(&info, ground, base);
                 task.lift_clock = 0.0;
                 task.state = StackState::Engaging;
                 return StackAction::None;
@@ -1279,8 +1360,7 @@ pub fn drive_stacker<T: TileSource>(
             // set stays — so a crate that moves during the line-up is
             // still met at its own bottom face rather than one it has
             // since left.
-            task.forks.target =
-                (info.pos.z - info.half_extents[2].abs() - plane.floor_z).max(0.0);
+            task.forks.target = fork_target_for(&info, ground, base);
             let arrived = task.forks.step(task.tuning.lift_rate, dt);
 
             // Step 1: square on to one face, a standoff back, tines clear.
@@ -1457,7 +1537,7 @@ pub fn drive_stacker<T: TileSource>(
                 offset: DVec3::new(
                     d.dot(f),
                     d.dot(left),
-                    info.pos.z - (plane.floor_z + task.forks.height),
+                    info.pos.z - (base + task.forks.height),
                 ),
                 rot_offset: Quat::from_rotation_z(-yaw) * info.rot,
             });
@@ -1478,8 +1558,8 @@ pub fn drive_stacker<T: TileSource>(
             // the agent holding a crate until `stuck()` fired a second
             // later.
             let approach =
-                approach_tile_at(plane, pos, board.column(job.spot, plane), 1);
-            agent.set_goal(plane.tile_center(approach.0, approach.1));
+                approach_tile_at(plane, pos, board.column(job.spot, plane, ground), 1);
+            agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
             if !super::replan(agent, plane, src, pos, &board.blocked_tiles()) {
                 task.carry = None;
                 task.blacklist_crate(id);
@@ -1507,13 +1587,11 @@ pub fn drive_stacker<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, plane.floor_z);
+            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
 
             // Tipped over while lifting: put it down where it is rather
             // than swinging it around.
-            let up = (agent_transform.rot * glam::Vec3::Z).as_dvec3();
-            let tilt = up.dot(DVec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
-            if tilt > task.tuning.max_carry_tilt_deg {
+            if tipped(agent_transform, ground, task.tuning) {
                 return release_here(task, agent, pose);
             }
 
@@ -1543,14 +1621,12 @@ pub fn drive_stacker<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, plane.floor_z);
+            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
             };
-            let up = (agent_transform.rot * glam::Vec3::Z).as_dvec3();
-            let tilt = up.dot(DVec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
-            if tilt > task.tuning.max_carry_tilt_deg {
+            if tipped(agent_transform, ground, task.tuning) {
                 return release_here(task, agent, pose);
             }
 
@@ -1560,12 +1636,12 @@ pub fn drive_stacker<T: TileSource>(
             // placed at 2.5 m and dropped two metres onto the floor — the
             // floor fallback in `place_target` lowers the target right
             // along with it.
-            let (top, _) = board.place_target(job.spot, plane, crates, task.tuning);
+            let (top, _) = board.place_target(job.spot, plane, ground, crates, task.tuning);
             // Step 6: the measured top face **plus a little bit**, so the
             // load clears the crate below on the way in rather than being
             // dragged across its top face.
             task.forks.target =
-                place_fork_height(top.z, carry, plane.floor_z, task.tuning)
+                place_fork_height(top.z, carry, base, task.tuning)
                     + task.tuning.place_clearance;
 
             task.lift_clock += dt;
@@ -1598,12 +1674,12 @@ pub fn drive_stacker<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, plane.floor_z);
+            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
             };
-            let (column, rot) = board.place_target(job.spot, plane, crates, task.tuning);
+            let (column, rot) = board.place_target(job.spot, plane, ground, crates, task.tuning);
 
             task.creep_clock += dt;
             if task.creep_clock >= task.tuning.creep_timeout {
@@ -1728,21 +1804,19 @@ pub fn drive_stacker<T: TileSource>(
                 return StackAction::None;
             }
 
-            let pose = carried_pose(pos, task.facing, task.forks, carry, plane.floor_z);
+            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
             };
-            let up = (agent_transform.rot * glam::Vec3::Z).as_dvec3();
-            let tilt = up.dot(DVec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
-            if tilt > task.tuning.max_carry_tilt_deg {
+            if tipped(agent_transform, ground, task.tuning) {
                 return release_here(task, agent, pose);
             }
 
             // Step 7: down onto the measured top face, `drop_clearance`
             // above it, the same target `Raising` closed on.
-            let (top, _) = board.place_target(job.spot, plane, crates, task.tuning);
-            task.forks.target = place_fork_height(top.z, carry, plane.floor_z, task.tuning);
+            let (top, _) = board.place_target(job.spot, plane, ground, crates, task.tuning);
+            task.forks.target = place_fork_height(top.z, carry, base, task.tuning);
 
             task.lift_clock += dt;
             let timed_out = task.lift_clock >= task.tuning.lift_timeout;
@@ -1838,14 +1912,12 @@ pub fn drive_stacker<T: TileSource>(
                 task.state = StackState::Idle;
                 return StackAction::None;
             };
-            let pose = carried_pose(pos, task.facing, task.forks, carry, plane.floor_z);
+            let pose = carried_pose(pos, task.facing, task.forks, carry, base);
 
             // Tipped over: the hold point has swung out over open space
             // and the cargo is sweeping the scene sideways. Put it down
             // where it is rather than carrying on.
-            let up = (agent_transform.rot * glam::Vec3::Z).as_dvec3();
-            let tilt = up.dot(DVec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
-            if tilt > task.tuning.max_carry_tilt_deg {
+            if tipped(agent_transform, ground, task.tuning) {
                 return release_here(task, agent, pose);
             }
 
@@ -1853,7 +1925,7 @@ pub fn drive_stacker<T: TileSource>(
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
             };
-            let (column, rot) = board.place_target(job.spot, plane, crates, task.tuning);
+            let (column, rot) = board.place_target(job.spot, plane, ground, crates, task.tuning);
 
             // Place when the *agent* is close enough, not when the cargo
             // happens to be over the column.
@@ -1932,7 +2004,7 @@ pub fn drive_stacker<T: TileSource>(
                     // corrects per tick, once the mast is at height.
                     let (aim, _) =
                         fork_approach_pose(column, rot, pos, task.tuning.haul_standoff);
-                    agent.set_goal(DVec3::new(aim.x, aim.y, plane.floor_z));
+                    agent.set_goal(DVec3::new(aim.x, aim.y, ground.height(DVec2::new(aim.x, aim.y))));
                     // Planned with the stack **unblocked**. The standing
                     // spot is inside the site tile, and
                     // `astar_tile_grid` returns no route at all for a
@@ -1998,7 +2070,7 @@ pub fn drive_stacker<T: TileSource>(
             // Chain-anchored: is the topmost crate actually resting on
             // the one below it, rather than measured against the fixed
             // tile the stack was started on. See `JobBoard::chain`.
-            if board.top_placed(job.spot, plane, crates, task.tuning).is_some_and(|k| k.sleeping) {
+            if board.top_placed(job.spot, plane, ground, crates, task.tuning).is_some_and(|k| k.sleeping) {
                 task.job = None;
                 task.state = StackState::Idle;
                 return StackAction::None;
@@ -2015,6 +2087,19 @@ pub fn drive_stacker<T: TileSource>(
             StackAction::None
         }
     }
+}
+
+/// The mast height that meets `crate_` at its bottom face, measured from
+/// the mast base.
+///
+/// Never below the ground **under the crate**: a crate sunk a few
+/// millimetres into the ground by the solver's slop would otherwise send
+/// the tines under the surface after it. On a level floor that floor was
+/// the mast base, and this was a clamp at zero; on a hill the crate can
+/// sit well above or below the machine.
+fn fork_target_for(crate_: &CrateInfo, ground: &Heightfield, base: f64) -> f64 {
+    let under = ground.height(DVec2::new(crate_.pos.x, crate_.pos.y));
+    (crate_.pos.z - crate_.half_extents[2].abs() - base).max(under - base)
 }
 
 /// Put the carried crate down where the agent is standing.
@@ -2226,10 +2311,6 @@ fn approach_tile_at(plane: NavPlane, from: DVec3, target: DVec3, tiles: i32) -> 
 mod tests {
     use super::*;
 
-    fn plane() -> NavPlane {
-        NavPlane::new((15, 15), 1.5, 0.0)
-    }
-
     fn tuning() -> StackTuning {
         StackTuning::for_agent_and_crate(
             [0.5, 0.5, 0.25],
@@ -2317,11 +2398,10 @@ mod tests {
     /// in one layer cannot compound into the next.
     #[test]
     fn each_layer_is_dropped_at_its_nominal_height() {
-        let p = plane();
         let t = tuning();
-        let z0 = drop_height_for_layer(p, 0, 0.5, t);
-        let z1 = drop_height_for_layer(p, 1, 0.5, t);
-        let z2 = drop_height_for_layer(p, 2, 0.5, t);
+        let z0 = drop_height_for_layer(0.0, 0, 0.5, t);
+        let z1 = drop_height_for_layer(0.0, 1, 0.5, t);
+        let z2 = drop_height_for_layer(0.0, 2, 0.5, t);
         assert!((z0 - (0.5 + t.drop_clearance)).abs() < 1e-9, "layer 0 at {z0}");
         assert!((z1 - z0 - 1.0).abs() < 1e-9, "layer 1 is {} above layer 0", z1 - z0);
         assert!((z2 - z1 - 1.0).abs() < 1e-9, "layer 2 is {} above layer 1", z2 - z1);
@@ -2341,8 +2421,8 @@ mod tests {
             rot_offset: Quat::IDENTITY,
         };
         let top_z = 1.0;
-        let floor_z = 0.0;
-        let got = place_fork_height(top_z, carry, floor_z, t);
+        let mast_base = 0.0;
+        let got = place_fork_height(top_z, carry, mast_base, t);
         let want = 1.01 + t.drop_clearance;
         assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
     }
@@ -2572,4 +2652,106 @@ mod tests {
         assert!(degenerate.pos.is_finite(), "degenerate facing gave {:?}", degenerate.pos);
     }
 
+    /// Ground rising 10 degrees toward +x.
+    fn hillside() -> Heightfield {
+        let t = 10f64.to_radians().tan();
+        Heightfield::from_fn(DVec2::splat(-12.0), 0.5, (49, 49), |q| q.x * t)
+    }
+
+    /// A creep is laid along the ground: the horizontal part the manoeuvre
+    /// asked for is kept exactly, and the result is tangent to the slope,
+    /// so the machine neither digs into the hill nor launches off it.
+    #[test]
+    fn a_creep_on_a_hillside_runs_along_the_ground() {
+        let g = hillside();
+        let n = g.smooth_normal(DVec2::ZERO, GROUND_FOOTPRINT);
+        for v in [DVec3::new(0.3, 0.0, 0.0), DVec3::new(-0.2, 0.1, 0.0), DVec3::new(0.0, 0.4, 0.0)] {
+            let got = along_ground(v, n);
+            assert_eq!((got.x, got.y), (v.x, v.y), "horizontal part changed");
+            assert!(got.dot(n).abs() < 1e-12, "{got:?} is not along the ground");
+        }
+        // Uphill climbs, downhill descends, across stays level.
+        assert!(along_ground(DVec3::X, n).z > 0.0);
+        assert!(along_ground(-DVec3::X, n).z < 0.0);
+        assert_eq!(along_ground(DVec3::Y, n).z, 0.0);
+        // Level ground leaves a creep exactly as it was.
+        assert_eq!(along_ground(DVec3::new(0.3, -0.1, 0.0), DVec3::Z), DVec3::new(0.3, -0.1, 0.0));
+    }
+
+    /// Standing square on a hill is not tipping over. Judged against world
+    /// up, a 10 degree slope and a 15 degree limit leave 5 degrees before
+    /// the machine dumps its load; judged against the ground, it has the
+    /// full 15.
+    #[test]
+    fn a_machine_square_on_a_hillside_is_not_tipped() {
+        let g = hillside();
+        let t = tuning();
+        let n = g.smooth_normal(DVec2::ZERO, GROUND_FOOTPRINT);
+        let square = Transform3D {
+            pos: DVec3::new(0.0, 0.0, 0.25),
+            rot: Quat::from_rotation_arc(glam::Vec3::Z, n.as_vec3()),
+        };
+        assert!(!tipped(&square, &g, t), "square on the slope read as tipped");
+        // Rolled well past the limit relative to the slope: tipped.
+        let rolled = Transform3D {
+            rot: Quat::from_rotation_x((t.max_carry_tilt_deg as f32 + 5.0).to_radians()) * square.rot,
+            ..square
+        };
+        assert!(tipped(&rolled, &g, t), "rolled past the limit and not tipped");
+    }
+
+    /// The load rides the hill with the machine: its height follows the
+    /// ground under the mast, and a pickup recorded against that same
+    /// ground leaves the crate exactly where it was lying.
+    #[test]
+    fn a_pickup_on_a_hillside_does_not_move_the_crate() {
+        let g = hillside();
+        let agent = DVec3::new(2.0, -1.0, 0.0);
+        let forks = Forks { height: 0.2, target: 0.2 };
+        let crate_pos = DVec3::new(3.25, -1.0, g.height(DVec2::new(3.25, -1.0)) + 0.5);
+        let base = mast_base(&g, agent);
+        // What `Inserting` records at the pickup edge.
+        let carry = Carry {
+            id: CrateId(7),
+            half_extents: [0.5; 3],
+            offset: DVec3::new(1.25, 0.0, crate_pos.z - (base + forks.height)),
+            rot_offset: Quat::IDENTITY,
+        };
+        let held = carried_pose(agent, DVec3::X, forks, carry, base);
+        assert!((held.pos - crate_pos).length() < 1e-12, "pickup moved the crate to {:?}", held.pos);
+
+        // Driven a metre uphill, the load climbs exactly as the ground
+        // under the machine does.
+        let ahead = agent + DVec3::new(1.0, 0.0, 0.0);
+        let moved = carried_pose(ahead, DVec3::X, forks, carry, mast_base(&g, ahead));
+        let climb = mast_base(&g, ahead) - base;
+        assert!((moved.pos.z - held.pos.z - climb).abs() < 1e-12);
+    }
+
+    /// The tines meet a crate at its bottom face wherever it lies — above
+    /// the machine or below it — and never dive under the ground it is
+    /// lying on.
+    #[test]
+    fn the_forks_meet_a_crate_at_its_bottom_face_uphill_or_down() {
+        let g = hillside();
+        let crate_at = |x: f64, sink: f64| CrateInfo {
+            id: CrateId(1),
+            pos: DVec3::new(x, 0.0, g.height(DVec2::new(x, 0.0)) + 0.5 - sink),
+            rot: Quat::IDENTITY,
+            half_extents: [0.5; 3],
+            carried_by_other: false,
+            sleeping: true,
+        };
+        let base = mast_base(&g, DVec3::ZERO);
+        let up = crate_at(1.25, 0.0);
+        assert!((fork_target_for(&up, &g, base) - (up.pos.z - 0.5 - base)).abs() < 1e-12);
+        assert!(fork_target_for(&up, &g, base) > 0.0, "uphill crate is above the mast base");
+        let down = crate_at(-1.25, 0.0);
+        assert!(fork_target_for(&down, &g, base) < 0.0, "downhill crate is below the mast base");
+        // Sunk into the ground by the solver's slop: the tines stop at the
+        // ground rather than following it under.
+        let sunk = crate_at(1.25, 0.004);
+        let under = g.height(DVec2::new(1.25, 0.0)) - base;
+        assert!((fork_target_for(&sunk, &g, base) - under).abs() < 1e-12);
+    }
 }
