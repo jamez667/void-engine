@@ -70,16 +70,17 @@
 //!   the *body* and let only the arms overhang, which means deriving the
 //!   approach goal from the chassis footprint rather than from the load.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::{DVec2, DVec3, Quat};
 
+use crate::avoid::Obstacle;
 use crate::components::Transform3D;
 use crate::pathfind::TileSource;
 use crate::terrain::Heightfield;
 
 use super::agent::{Agent3D, AgentState};
-use super::jobs::{Job, JobBoard};
+use super::jobs::{Job, JobBoard, SpotId};
 use super::nav::NavPlane;
 use super::steer::{along_ground, WalkTuning3D};
 
@@ -326,6 +327,14 @@ pub struct StackTuning {
     pub max_carry_tilt_deg: f64,
     /// How long an abandoned crate is ignored for.
     pub blacklist_time: f32,
+    /// How long a spot the machine could not get to is passed over.
+    ///
+    /// Something is in the way — a crate dropped on it, or across the
+    /// only approach — and loads go to the next spot meanwhile. Long
+    /// enough that the machine is not back at the same blocked spot with
+    /// the very next load; short enough that it tries again once the way
+    /// may have cleared.
+    pub spot_skip_time: f32,
     /// How far back from a crate's centre the machine lines up before
     /// driving its arms in either side of it.
     ///
@@ -397,6 +406,9 @@ pub struct StackTuning {
     /// a creep: the precise move to the pile is `Lining`'s, made at
     /// height once the load is clear of it.
     pub haul_standoff: f64,
+    /// The machine's own radius for avoidance: the half-diagonal of its
+    /// footprint, so a corner never clips what the centre steers past.
+    pub body_radius: f64,
 }
 
 /// How thick each clamp pad is, in metres — the part that presses on the
@@ -694,6 +706,7 @@ impl StackTuning {
             // Longer than the walker's own stall timeout, so a crate
             // abandoned for stalling is not immediately re-picked.
             blacklist_time: super::STALL_TIMEOUT * 3.0,
+            spot_skip_time: 30.0,
             // Far enough back that the **arm tips** are outside the
             // crate, not just the chassis.
             //
@@ -734,6 +747,7 @@ impl StackTuning {
                 + crate_half[0].abs()
                 + APPROACH_CLEARANCE
                 + walk.goal_radius,
+            body_radius: agent_half[0].abs().hypot(agent_half[1].abs()),
             // One crate height per second. See the field docs.
             lift_rate: crate_height,
             // Mid-crate: already the height a crate on the ground is
@@ -811,6 +825,8 @@ pub struct StackTask {
     pub job: Option<Job>,
     /// Crates recently given up on, and how long is left on each.
     blacklist: HashMap<CrateId, f32>,
+    /// Spots recently found unreachable, and how long is left on each.
+    skipped_spots: HashMap<SpotId, f32>,
     /// Seconds spent in [`StackState::Settling`].
     settle_clock: f32,
     /// The direction the cargo is held in, slewed rather than snapped.
@@ -874,6 +890,7 @@ impl StackTask {
             target: None,
             job: None,
             blacklist: HashMap::new(),
+            skipped_spots: HashMap::new(),
             settle_clock: 0.0,
             facing: DVec3::X,
             // Parked: mid-crate height, arms open.
@@ -921,6 +938,32 @@ impl StackTask {
             carry.id,
             carried_pose(agent_pos, self.facing, self.clamp, carry, mast_base(ground, agent_pos)),
         ))
+    }
+
+    /// What the machine should steer and route around this tick: every
+    /// crate, except the three it means to reach.
+    ///
+    /// * The one it is fetching. Its approach tile is right beside it, and
+    ///   steering away from it pushes the machine off its own goal.
+    /// * The one it is carrying, which moves with it.
+    /// * The stack it is building — the crates it placed there, by id, not
+    ///   whatever happens to be near the spot. The haul ends a standoff
+    ///   from the pile, well inside any sensible avoidance range, so
+    ///   avoiding it would keep the machine from ever arriving.
+    ///
+    /// Everything else — loose crates, a stray dropped on the spot, and
+    /// finished stacks on other spots — is in the way and gets gone round.
+    /// A stray the machine cannot get past is what makes it give up on
+    /// that spot and take its load to the next (see `Hauling`).
+    pub fn obstacles(&self, board: &JobBoard, crates: &[CrateInfo]) -> Vec<Obstacle> {
+        let carried = self.carry.map(|c| c.id);
+        let own_stack = self.job.map_or(&[][..], |j| board.placed(j.spot));
+        crates
+            .iter()
+            .filter(|c| Some(c.id) != carried && Some(c.id) != self.target)
+            .filter(|c| !own_stack.contains(&c.id))
+            .map(|c| Obstacle::new(c.pos, c.half_extents[0].abs().hypot(c.half_extents[1].abs())))
+            .collect()
     }
 
     /// Whether the machine is manoeuvring itself rather than walking.
@@ -978,6 +1021,19 @@ impl StackTask {
             *t -= dt;
             *t > 0.0
         });
+        self.skipped_spots.retain(|_, t| {
+            *t -= dt;
+            *t > 0.0
+        });
+    }
+
+    /// Whether `id` is being passed over because it could not be reached.
+    pub fn spot_skipped(&self, id: SpotId) -> bool {
+        self.skipped_spots.contains_key(&id)
+    }
+
+    fn skip_spot(&mut self, id: SpotId) {
+        self.skipped_spots.insert(id, self.tuning.spot_skip_time);
     }
 
     /// Give up on whatever is being carried or fetched.
@@ -1104,6 +1160,14 @@ pub fn drop_height_for_layer(
 /// so its slot in the broadphase lagging a tick behind is harmless; only
 /// writing its *pose* early is not.
 ///
+/// # Obstacles
+///
+/// Fills `agent.obstacles` from `crates` (see [`StackTask::obstacles`]),
+/// and `agent.load` with the held crate's disc, so the walker steers both
+/// the machine and its load round them; routes are planned around them
+/// too. Callers
+/// set the rest of `agent.avoid` once, for the machine's speed.
+///
 /// # On a slope
 ///
 /// Every [`StackAction::Creep`] comes back already laid along the ground
@@ -1124,6 +1188,17 @@ pub fn drive_stacker<T: TileSource>(
     crates: &[CrateInfo],
     dt: f32,
 ) -> StackAction {
+    // What to go round, refreshed every tick: crates move, land and get
+    // dropped, and a list from when the route was planned is stale by the
+    // time the walker reaches them.
+    agent.obstacles = task.obstacles(board, crates);
+    agent.avoid.self_radius = task.tuning.body_radius;
+    // The load, where it rides this tick, so the walker keeps it clear too.
+    agent.load = task.carry.map(|carry| {
+        let pos = agent_transform.pos;
+        let at = carried_pose(pos, task.facing, task.clamp, carry, mast_base(ground, pos)).pos;
+        Obstacle::new(at, carry.half_extents[0].abs().hypot(carry.half_extents[1].abs()))
+    });
     let action = stack_tick(task, agent, agent_transform, plane, ground, src, board, crates, dt);
     match action {
         StackAction::Creep { velocity } => {
@@ -1290,7 +1365,15 @@ fn stack_tick<T: TileSource>(
     match task.state {
         StackState::Idle => {
             board.prune(plane, ground, crates, task.tuning);
-            let Some(job) = board.next_job(plane, ground, pos, crates, task.tuning, |id| task.blacklisted(id)) else {
+            let Some(job) = board.next_job(
+                plane,
+                ground,
+                pos,
+                crates,
+                task.tuning,
+                |id| task.blacklisted(id),
+                |s| task.spot_skipped(s),
+            ) else {
                 return StackAction::NoJob;
             };
             let Some(next) = crates.iter().find(|c| c.id == job.cargo) else {
@@ -1322,7 +1405,7 @@ fn stack_tick<T: TileSource>(
             //
             // The ring exists to stop the agent clipping the tower while
             // *carrying*, which is when the collision actually matters.
-            if !super::replan(agent, plane, src, pos, &Default::default()) {
+            if !plan_around(agent, plane, src, pos, &Default::default()) {
                 task.blacklist_crate(job.cargo);
                 return StackAction::NoJob;
             }
@@ -1631,7 +1714,9 @@ fn stack_tick<T: TileSource>(
             let approach =
                 approach_tile_at(plane, pos, board.column(job.spot, plane, ground), 1);
             agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
-            if !super::replan(agent, plane, src, pos, &board.blocked_tiles()) {
+            if !plan_around(agent, plane, src, pos, &board.blocked_tiles())
+                && !retarget(task, agent, board, plane, ground, src, crates, pos)
+            {
                 task.carry = None;
                 task.blacklist_crate(id);
                 task.abandon(agent);
@@ -1754,8 +1839,12 @@ fn stack_tick<T: TileSource>(
 
             task.creep_clock += dt;
             if task.creep_clock >= task.tuning.creep_timeout {
-                // Could not get the load over the column. Put it down
-                // where it stands rather than carrying it forever.
+                // Could not get the load over the column — something is in
+                // the way. Take it to the next spot, and only put it down
+                // where it stands if there is none.
+                if retarget(task, agent, board, plane, ground, src, crates, pos) {
+                    return StackAction::None;
+                }
                 return release_here(task, agent, pose);
             }
 
@@ -2005,6 +2094,19 @@ fn stack_tick<T: TileSource>(
             let Some(job) = task.job else {
                 return release_here(task, agent, pose);
             };
+            // Can't get there: wedged on the way, or no route at all. Take
+            // the load to the next spot with room instead, and only put it
+            // down where it stands if there is none. Checked **before**
+            // the final approach below, which returns early: a crate
+            // sitting where the machine has to stand stalls it right there,
+            // and checking only afterwards left it stalled for good.
+            if agent.stuck() || agent.state == AgentState::Blocked {
+                if retarget(task, agent, board, plane, ground, src, crates, pos) {
+                    return StackAction::None;
+                }
+                return release_here(task, agent, pose);
+            }
+
             let (column, rot) = board.place_target(job.spot, plane, ground, crates, task.tuning);
 
             // Place when the *agent* is close enough, not when the cargo
@@ -2096,7 +2198,7 @@ fn stack_tick<T: TileSource>(
                     // The ring keeps the agent from clipping the tower
                     // while walking *past* it. Driving up to set a load
                     // down is the one time it has to be let in.
-                    super::replan(agent, plane, src, pos, &Default::default());
+                    plan_around(agent, plane, src, pos, &Default::default());
                 }
 
                 // Stop and raise once the **cargo** is over the column.
@@ -2107,11 +2209,18 @@ fn stack_tick<T: TileSource>(
                 // Step 4 ends at the standoff, not on top of the pile.
                 // Raising happens out here, and only then does the
                 // machine go in — which is `Lining`.
-                let stood_off = plane.flatten(pos - column).length();
-                if stood_off
-                    <= task.tuning.haul_standoff + agent.tuning.goal_radius
-                    && agent.state == AgentState::Arrived
-                {
+                //
+                // Gated on the walker having arrived, **not** on also being
+                // within `haul_standoff + goal_radius` of the column. That
+                // window was 2 cm too tight to be reliable: when the
+                // standing spot is on the tile the machine already stands
+                // on, the route is empty, the walker reports `Arrived`
+                // without moving, and a machine 2.98 m out against a
+                // 2.96 m window waited there for good. Where it stops does
+                // not matter here — this branch only runs inside
+                // `place_reach`, where the load is still clear of the
+                // pile, and `Lining` drives it to the exact pose.
+                if agent.state == AgentState::Arrived {
                     agent.stop();
                     task.lift_clock = 0.0;
                     task.creep_clock = 0.0;
@@ -2126,13 +2235,6 @@ fn stack_tick<T: TileSource>(
                 // it has arrived, with the load riding over the pile
                 // exactly as `carried_pose` places it regardless.
                 return StackAction::None;
-            }
-
-            // Wedged on the way. Put the crate down rather than carrying
-            // it around forever — that also restores the one-crate
-            // invariant from this path.
-            if agent.stuck() {
-                return release_here(task, agent, pose);
             }
 
             StackAction::None
@@ -2191,6 +2293,68 @@ fn level(rot: Quat) -> Quat {
 /// a crate's middle is half a crate above whatever it is resting on.
 fn grip_target_for(crate_: &CrateInfo, base: f64) -> f64 {
     crate_.pos.z - base
+}
+
+/// Plan the agent's route to its goal around the crates in its obstacle
+/// list as well as the tiles in `extra`.
+///
+/// The obstacles' tiles are blocked for the search except the ones the
+/// route starts and ends on: A* finds no route at all to a blocked goal,
+/// and a machine standing next to a crate may have it spilling into its
+/// own tile. If nothing gets through — a crate boxed in by others, say —
+/// it plans as it used to, through them, and leaves the steering to find
+/// a way round on the spot; a machine that walks into a crate is better
+/// than one that gives up on the job.
+fn plan_around<T: TileSource>(
+    agent: &mut Agent3D,
+    plane: NavPlane,
+    src: &T,
+    from: DVec3,
+    extra: &HashSet<(i32, i32)>,
+) -> bool {
+    let mut blocked = plane.blocked_cells_from(&agent.obstacles, agent.avoid.self_radius);
+    blocked.extend(extra.iter().copied());
+    blocked.remove(&plane.pos_to_tile(from));
+    if let Some(goal) = agent.goal {
+        blocked.remove(&plane.pos_to_tile(goal));
+    }
+    super::replan(agent, plane, src, from, &blocked) || super::replan(agent, plane, src, from, extra)
+}
+
+/// Give up on the job's spot for a while and send the load to the next
+/// spot with room that a route reaches, walking there from `from`.
+///
+/// Returns whether one was found; the task is then `Hauling` toward it,
+/// with the haul's approach reset. Every spot tried and found unreachable
+/// is skipped too, so a load is not sent round the same blocked spots.
+#[allow(clippy::too_many_arguments)]
+fn retarget<T: TileSource>(
+    task: &mut StackTask,
+    agent: &mut Agent3D,
+    board: &JobBoard,
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    crates: &[CrateInfo],
+    from: DVec3,
+) -> bool {
+    let Some(job) = task.job else { return false };
+    task.skip_spot(job.spot);
+    // Without the load itself, which would read as a stray over whichever
+    // spot it is held above.
+    let others: Vec<CrateInfo> = crates.iter().filter(|c| c.id != job.cargo).copied().collect();
+    while let Some(spot) = board.open_spot(plane, ground, &others, task.tuning, |s| task.spot_skipped(s)) {
+        let approach = approach_tile_at(plane, from, board.column(spot, plane, ground), 1);
+        agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
+        if plan_around(agent, plane, src, from, &board.blocked_tiles()) {
+            task.job = Some(Job { cargo: job.cargo, spot });
+            task.final_approach = false;
+            task.state = StackState::Hauling;
+            return true;
+        }
+        task.skip_spot(spot);
+    }
+    false
 }
 
 /// Put the carried crate down where the agent is standing.
@@ -2904,5 +3068,96 @@ mod tests {
         let up_axis = on_side * glam::Vec3::Y;
         assert!(up_axis.z.abs() > 0.99);
         assert!(((l * glam::Vec3::Y).z.abs() - 1.0).abs() < 1e-5);
+    }
+
+    /// The machine goes round every crate but the three it means to reach:
+    /// the one it is fetching, the one it holds, and its own stack.
+    #[test]
+    fn obstacles_are_every_crate_but_the_ones_being_worked_on() {
+        let plane = NavPlane::new((15, 15), 1.5);
+        let board = JobBoard::new(vec![super::super::jobs::Spot { tile: (3, 2), capacity: 2 }]);
+        let site = plane.tile_xy(3, 2);
+        let at = |id: u32, x: f64, y: f64| CrateInfo {
+            id: CrateId(id),
+            pos: DVec3::new(x, y, 0.5),
+            rot: Quat::IDENTITY,
+            half_extents: [0.5; 3],
+            carried_by_other: false,
+            sleeping: true,
+        };
+        let crates = [
+            at(1, 0.0, 0.0),             // loose: in the way
+            at(2, 4.0, -3.0),            // being fetched
+            at(3, 2.0, 2.0),             // being carried
+            at(4, site.x + 0.1, site.y), // on the stack being built
+        ];
+        let mut board = board;
+        board.record_placed(super::super::jobs::SpotId(0), CrateId(4));
+        let mut task = StackTask::new(tuning());
+        task.target = Some(CrateId(2));
+        task.job = Some(Job { cargo: CrateId(2), spot: super::super::jobs::SpotId(0) });
+        task.carry = Some(Carry {
+            id: CrateId(3),
+            half_extents: [0.5; 3],
+            offset: DVec3::ZERO,
+            rot_offset: Quat::IDENTITY,
+        });
+        let obs = task.obstacles(&board, &crates);
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert_eq!(obs[0].pos, crates[0].pos);
+        assert!((obs[0].radius - 0.5f64.hypot(0.5)).abs() < 1e-12);
+
+        // With no job, the stack's crates are just crates.
+        task.job = None;
+        assert_eq!(task.obstacles(&board, &crates).len(), 2);
+
+        // A stray sitting on the site is not the stack: it is in the way.
+        task.job = Some(Job { cargo: CrateId(2), spot: super::super::jobs::SpotId(0) });
+        let stray = [crates[0], crates[1], crates[2], crates[3], at(5, site.x, site.y + 0.2)];
+        assert_eq!(task.obstacles(&board, &stray).len(), 2);
+    }
+
+    /// A load that cannot reach its spot is sent to the next one, and the
+    /// spot it gave up on is skipped — not retried with the very next load.
+    #[test]
+    fn an_unreachable_spot_sends_the_load_to_the_next() {
+        struct Open;
+        impl TileSource for Open {
+            fn dims(&self) -> (u32, u32) {
+                (15, 15)
+            }
+            fn blocks(&self, c: i32, r: i32) -> bool {
+                c < 0 || r < 0 || c >= 15 || r >= 15
+            }
+        }
+        use super::super::jobs::Spot;
+        let plane = NavPlane::new((15, 15), 1.5);
+        let ground = Heightfield::flat(DVec2::splat(-12.0), DVec2::splat(12.0), 0.0);
+        let board = JobBoard::new(vec![
+            Spot { tile: (3, 2), capacity: 2 },
+            Spot { tile: (6, 2), capacity: 2 },
+            Spot { tile: (9, 2), capacity: 2 },
+        ]);
+        let mut task = StackTask::new(tuning());
+        task.job = Some(Job { cargo: CrateId(4), spot: SpotId(0) });
+        task.state = StackState::Hauling;
+        let mut agent = Agent3D::new(WalkTuning3D::default());
+        let from = DVec3::new(0.0, -3.0, 0.25);
+
+        assert!(retarget(&mut task, &mut agent, &board, plane, &ground, &Open, &[], from));
+        assert_eq!(task.job, Some(Job { cargo: CrateId(4), spot: SpotId(1) }));
+        assert_eq!(task.state, StackState::Hauling);
+        assert!(agent.path.is_some(), "the new haul is planned");
+        assert!(task.spot_skipped(SpotId(0)));
+
+        // Blocked again: on to the third, still skipping the first.
+        assert!(retarget(&mut task, &mut agent, &board, plane, &ground, &Open, &[], from));
+        assert_eq!(task.job.map(|j| j.spot), Some(SpotId(2)));
+        // And with every spot skipped there is nowhere to go.
+        assert!(!retarget(&mut task, &mut agent, &board, plane, &ground, &Open, &[], from));
+
+        // The skips expire, so a cleared spot is used again.
+        task.tick_blacklist(task.tuning.spot_skip_time + 0.1);
+        assert!(!task.spot_skipped(SpotId(0)));
     }
 }

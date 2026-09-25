@@ -245,7 +245,7 @@ pub fn steering_force_avoiding(
     obstacles: &[Obstacle],
     avoid: AvoidTuning,
 ) -> DVec3 {
-    steering_force_on(pos, velocity, target, mass, is_final, tuning, obstacles, avoid, DVec3::Z)
+    steering_force_on(pos, velocity, target, mass, is_final, tuning, obstacles, avoid, None, DVec3::Z)
 }
 
 /// [`steering_force_avoiding`], for an agent standing on ground whose up
@@ -278,6 +278,7 @@ pub fn steering_force_on(
     tuning: WalkTuning3D,
     obstacles: &[Obstacle],
     avoid: AvoidTuning,
+    load: Option<Obstacle>,
     ground_n: DVec3,
 ) -> DVec3 {
     // Flatten first: routes are planned across the ground, so heading and
@@ -322,6 +323,25 @@ pub fn steering_force_on(
             heading = DVec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
             if heading == DVec3::ZERO {
                 heading = to_target / distance;
+            }
+        }
+        // Then again from the load, if one is held out ahead. The body's
+        // bend already avoids what the body would hit; this bends it
+        // further for what the *load* would hit, which the body passes
+        // wide of — a crate a metre ahead of the machine and off to one
+        // side is invisible to a disc round the machine.
+        if let Some(load) = load {
+            let from_load = AvoidTuning { self_radius: load.radius, ..avoid };
+            if let Some(dir) = crate::avoid::steer_around(
+                DVec3::new(load.pos.x, load.pos.y, 0.0),
+                heading,
+                obstacles,
+                from_load,
+            ) {
+                let bent = DVec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
+                if bent != DVec3::ZERO {
+                    heading = bent;
+                }
             }
         }
     }
@@ -583,7 +603,7 @@ mod tests {
 
     fn on(n: DVec3, target: DVec3, velocity: DVec3) -> DVec3 {
         let t = WalkTuning3D { max_force: f64::MAX, ..tuning() };
-        steering_force_on(DVec3::ZERO, velocity, target, 80.0, false, t, &[], AvoidTuning::default(), n)
+        steering_force_on(DVec3::ZERO, velocity, target, 80.0, false, t, &[], AvoidTuning::default(), None, n)
     }
 
     /// Level ground is the old answer exactly, not approximately: every
@@ -596,7 +616,7 @@ mod tests {
             (DVec3::new(-4.0, 0.0, 5.0), DVec3::ZERO),
         ] {
             let old = steering_force(DVec3::ZERO, vel, target, 80.0, false, t);
-            let new = steering_force_on(DVec3::ZERO, vel, target, 80.0, false, t, &[], AvoidTuning::default(), DVec3::Z);
+            let new = steering_force_on(DVec3::ZERO, vel, target, 80.0, false, t, &[], AvoidTuning::default(), None, DVec3::Z);
             assert_eq!(old, new);
         }
     }
@@ -640,5 +660,26 @@ mod tests {
         let tip = m * 9.81 * (cos * 0.5 / 0.35 - sin);
         assert!(t.max_force > needed, "{} N cannot climb, needs {needed:.0}", t.max_force);
         assert!(t.max_force < tip, "{} N tips going downhill at {tip:.0}", t.max_force);
+    }
+
+    /// A crate the body would pass but its load would hit must still bend
+    /// the walk: the load is held a metre out ahead, off the body's disc.
+    #[test]
+    fn a_held_load_is_steered_clear_as_well_as_the_body() {
+        let t = WalkTuning3D { max_force: f64::MAX, ..tuning() };
+        let avoid = AvoidTuning::for_speed(0.7, 0.7, 0.8);
+        // Walking along +x. An obstacle 2.2 m ahead and 1.6 m to the left:
+        // clear of the body's path, but square in the path of a load held
+        // 1.3 m out to the front-left.
+        let obstacles = [Obstacle::new(DVec3::new(2.2, 1.6, 0.0), 0.7)];
+        let target = DVec3::new(20.0, 0.0, 0.0);
+        let v = DVec3::new(3.0, 0.0, 0.0);
+        let bare = steering_force_on(DVec3::ZERO, v, target, 80.0, false, t, &obstacles, avoid, None, DVec3::Z);
+        let load = Obstacle::new(DVec3::new(1.0, 0.9, 0.0), 0.7);
+        let laden = steering_force_on(DVec3::ZERO, v, target, 80.0, false, t, &obstacles, avoid, Some(load), DVec3::Z);
+        assert!(
+            laden.y < bare.y - 1e-6,
+            "the load was not steered away from the crate: bare {bare:?}, laden {laden:?}",
+        );
     }
 }

@@ -184,6 +184,7 @@ pub fn drive_agent(
         agent.tuning,
         &agent.obstacles,
         agent.avoid,
+        agent.load,
         ground_n,
     );
 

@@ -64,6 +64,16 @@ pub struct Agent3D {
     pub obstacles: Vec<Obstacle>,
     /// How hard to steer around what is in [`Self::obstacles`].
     pub avoid: AvoidTuning,
+    /// Something the agent is holding out ahead of itself, as a disc in
+    /// the world: where it is this tick and how wide.
+    ///
+    /// Steering keeps *this* clear of the obstacles as well as the
+    /// agent's own body. A load carried a metre out in front is not
+    /// covered by any sensible radius round the body — a disc big enough
+    /// to reach it makes the agent too wide to get anywhere, and one that
+    /// is not walks the load straight through the crate the body missed.
+    /// `None` when empty-handed.
+    pub load: Option<Obstacle>,
     /// Distance to the current waypoint last tick, for the stall check.
     last_distance: f64,
 }
@@ -78,6 +88,7 @@ impl Agent3D {
             stall_time: 0.0,
             obstacles: Vec::new(),
             avoid: AvoidTuning::default(),
+            load: None,
             last_distance: f64::INFINITY,
         }
     }

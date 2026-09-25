@@ -285,6 +285,22 @@ impl JobBoard {
             .sum()
     }
 
+    /// Whether a crate this board did not put there is sitting on spot
+    /// `id` — within `reach` of its column and not one of its placed
+    /// crates.
+    ///
+    /// Nothing can be stacked there: the stray is not part of the stack,
+    /// so the next layer would be lowered straight into it.
+    pub fn occupied_by_stranger(&self, id: SpotId, plane: NavPlane, crates: &[CrateInfo], reach: f64) -> bool {
+        let column = self.column_xy(id, plane);
+        let placed = self.placed(id);
+        crates.iter().any(|c| {
+            !c.carried_by_other
+                && !placed.contains(&c.id)
+                && DVec2::new(c.pos.x, c.pos.y).distance(column) <= reach
+        })
+    }
+
     /// Whether `pos` is over any spot's tile, planar.
     pub fn in_any_column(&self, plane: NavPlane, pos: DVec3, tuning: StackTuning) -> bool {
         (0..self.spots.len() as u32).any(|i| {
@@ -296,7 +312,8 @@ impl JobBoard {
     /// The next job to run, or `None` if no spot has room or no crate
     /// qualifies.
     ///
-    /// Picks the **first** spot in index order with room, then the
+    /// Picks the **first** spot in index order with room that
+    /// `skip_spot` does not rule out, then the
     /// planar-nearest crate to `from` that is not carried by something
     /// else, not already placed on any spot, not `excluded` (the task's
     /// own blacklist, taken as a closure since the field stays private to
@@ -305,6 +322,7 @@ impl JobBoard {
     /// Known, pre-existing wart: a foreign crate that lands *in* a
     /// column but off the stack is neither counted by [`JobBoard::chain`]
     /// nor fetched by this — it is invisible to the board either way.
+    #[allow(clippy::too_many_arguments)]
     pub fn next_job(
         &self,
         plane: NavPlane,
@@ -313,13 +331,11 @@ impl JobBoard {
         crates: &[CrateInfo],
         tuning: StackTuning,
         excluded: impl Fn(CrateId) -> bool,
+        skip_spot: impl Fn(SpotId) -> bool,
     ) -> Option<Job> {
-        let spot_idx = (0..self.spots.len() as u32)
-            .find(|&i| self.has_room(SpotId(i), plane, ground, crates, tuning))?;
-        let spot = SpotId(spot_idx);
+        let spot = self.open_spot(plane, ground, crates, tuning, skip_spot)?;
 
         let already_placed: HashSet<CrateId> = self.placed.iter().flatten().copied().collect();
-
         let cargo = crates
             .iter()
             .filter(|c| !c.carried_by_other)
@@ -334,6 +350,29 @@ impl JobBoard {
             .id;
 
         Some(Job { cargo, spot })
+    }
+
+    /// The first spot, in index order, with room for another layer, not
+    /// occupied by a stray crate, and not `skip`ped — the task skips a spot
+    /// it could not get to for a while, so its load goes to the next one
+    /// rather than nowhere.
+    ///
+    /// `crates` must not include a crate being carried: held out over a
+    /// spot, it would read as a stray sitting on it.
+    pub fn open_spot(
+        &self,
+        plane: NavPlane,
+        ground: &Heightfield,
+        crates: &[CrateInfo],
+        tuning: StackTuning,
+        skip: impl Fn(SpotId) -> bool,
+    ) -> Option<SpotId> {
+        let reach = tuning.settle_xy_tolerance * 2.0;
+        (0..self.spots.len() as u32).map(SpotId).find(|&id| {
+            !skip(id)
+                && self.has_room(id, plane, ground, crates, tuning)
+                && !self.occupied_by_stranger(id, plane, crates, reach)
+        })
     }
 
     /// Tiles a stacked spot occupies, for a caller's pathfinding
@@ -479,5 +518,44 @@ mod tests {
         let (target, rot) = board.place_target(SpotId(0), p, &g, &[], tuning());
         assert_eq!(rot, Quat::IDENTITY);
         assert_eq!(target.z, g.height(DVec2::new(target.x, target.y)));
+    }
+
+    /// A skipped spot is passed over; the next one with room is chosen.
+    #[test]
+    fn a_skipped_spot_hands_its_turn_to_the_next() {
+        let p = plane();
+        let g = rough();
+        let board = JobBoard::new(vec![
+            Spot { tile: (3, 2), capacity: 2 },
+            Spot { tile: (6, 2), capacity: 2 },
+        ]);
+        let t = tuning();
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(0)));
+        assert_eq!(board.open_spot(p, &g, &[], t, |s| s == SpotId(0)), Some(SpotId(1)));
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| true), None);
+
+        let loose = [crate_at(1, DVec3::new(0.0, -3.0, 0.5))];
+        let job = board.next_job(p, &g, DVec3::ZERO, &loose, t, |_| false, |s| s == SpotId(0));
+        assert_eq!(job.map(|j| j.spot), Some(SpotId(1)));
+    }
+
+    /// A spot with a stray crate on it is not open: stacking there would
+    /// lower the next layer into the stray.
+    #[test]
+    fn a_spot_with_a_stray_on_it_is_passed_over() {
+        let p = plane();
+        let g = rough();
+        let mut board = JobBoard::new(vec![
+            Spot { tile: (3, 2), capacity: 2 },
+            Spot { tile: (6, 2), capacity: 2 },
+        ]);
+        let t = tuning();
+        let c0 = board.column(SpotId(0), p, &g);
+        let stray = [crate_at(9, c0 + DVec3::new(0.2, 0.0, 0.5))];
+        assert!(board.occupied_by_stranger(SpotId(0), p, &stray, 0.75));
+        assert_eq!(board.open_spot(p, &g, &stray, t, |_| false), Some(SpotId(1)));
+        // Once it is part of the stack, it is not a stray.
+        board.record_placed(SpotId(0), CrateId(9));
+        assert!(!board.occupied_by_stranger(SpotId(0), p, &stray, 0.75));
     }
 }
