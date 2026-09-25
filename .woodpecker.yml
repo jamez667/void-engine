@@ -198,8 +198,8 @@ steps:
       - |
         out=$(cargo test --lib ai3d:: 2>&1)
         echo "$out"
-        echo "$out" | grep -q "80 passed" || {
-          echo "expected 80 walking-agent tests"
+        echo "$out" | grep -q "81 passed" || {
+          echo "expected 81 walking-agent tests"
           exit 1
         }
       - |

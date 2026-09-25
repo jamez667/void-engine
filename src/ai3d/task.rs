@@ -1529,7 +1529,12 @@ fn stack_tick<T: TileSource>(
                     d.dot(left),
                     info.pos.z - (base + task.forks.height),
                 ),
-                rot_offset: Quat::from_rotation_z(-yaw) * info.rot,
+                // Level, not as it lay. A crate on a hillside is tilted
+                // by the slope, and the tines are level: taking its
+                // weight seats it flat on them. Keeping the tilt would
+                // carry it all the way to the stack and set it down on a
+                // corner.
+                rot_offset: Quat::from_rotation_z(-yaw) * level(info.rot),
             });
             task.target = None;
             task.final_approach = false;
@@ -2077,6 +2082,20 @@ fn stack_tick<T: TileSource>(
             StackAction::None
         }
     }
+}
+
+/// `rot` with its tilt taken out: whichever of the box's axes is nearest
+/// vertical is turned to point straight up (or down) by the smallest
+/// rotation that does it. The box keeps its heading and which face is on
+/// top, which is what a crate settling onto level tines keeps.
+fn level(rot: Quat) -> Quat {
+    let axes = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].map(|a| rot * a);
+    let up = axes
+        .into_iter()
+        .max_by(|a, b| a.z.abs().total_cmp(&b.z.abs()))
+        .unwrap_or(glam::Vec3::Z);
+    let to = if up.z >= 0.0 { glam::Vec3::Z } else { glam::Vec3::NEG_Z };
+    (Quat::from_rotation_arc(up, to) * rot).normalize()
 }
 
 /// The mast height that meets `crate_` at its bottom face, measured from
@@ -2743,5 +2762,27 @@ mod tests {
         let sunk = crate_at(1.25, 0.004);
         let under = g.height(DVec2::new(1.25, 0.0)) - base;
         assert!((fork_target_for(&sunk, &g, base) - under).abs() < 1e-12);
+    }
+
+    /// Levelling strips a slope's tilt and nothing else: the heading and
+    /// the face on top survive, and a level box is left exactly alone.
+    #[test]
+    fn levelling_a_tilted_crate_keeps_its_heading() {
+        let yawed = Quat::from_rotation_z(0.6);
+        assert!(level(yawed).angle_between(yawed) < 1e-5, "a level box was turned");
+        let on_slope = Quat::from_rotation_y(0.17) * yawed;
+        let l = level(on_slope);
+        assert!((l * glam::Vec3::Z - glam::Vec3::Z).length() < 1e-5, "still tilted");
+        let heading = |q: Quat| {
+            let x = q * glam::Vec3::X;
+            x.y.atan2(x.x)
+        };
+        assert!((heading(l) - heading(on_slope)).abs() < 0.02, "heading changed");
+        // Lying on its side: the face that was nearest up ends up on top.
+        let on_side = Quat::from_rotation_x(1.5);
+        let l = level(on_side);
+        let up_axis = on_side * glam::Vec3::Y;
+        assert!(up_axis.z.abs() > 0.99);
+        assert!(((l * glam::Vec3::Y).z.abs() - 1.0).abs() < 1e-5);
     }
 }
