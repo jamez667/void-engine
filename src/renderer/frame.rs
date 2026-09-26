@@ -127,6 +127,7 @@ impl Renderer {
         #[cfg(feature = "render3d")]
         {
             self.pending_draws.clear();
+            self.pending_transparent.clear();
             self.point_lights_3d.clear();
             for h in std::mem::take(&mut self.transient_handles) {
                 self.meshes.remove(h);
@@ -227,6 +228,31 @@ impl Renderer {
                         );
                         slot += 1;
                     }
+                }
+            }
+            order
+        };
+
+        // See-through instances take the slots after the solid ones,
+        // furthest from the camera first so nearer ones blend over them.
+        // Everything is camera-relative, so the distance is the model's
+        // translation.
+        #[cfg(feature = "render3d")]
+        let transparent_order: Vec<(super::mesh_store::MeshHandle, u32)> = {
+            let mut order = Vec::new();
+            if let Some(r3d) = self.render3d.as_ref() {
+                let first = mesh_order.iter().map(|(_, n)| *n).sum::<u32>();
+                let mut draws: Vec<&super::mesh_store::MeshDraw> = self.pending_transparent.iter().collect();
+                draws.sort_by(|a, b| b.model.w_axis.truncate().length().total_cmp(&a.model.w_axis.truncate().length()));
+                for (i, d) in draws.into_iter().enumerate() {
+                    let slot = first + i as u32;
+                    let u = super::render3d::InstanceUniform {
+                        model: d.model.to_cols_array_2d(),
+                        tint: d.color,
+                        detail: [self.meshes.detail(d.handle), 0.0, 0.0, 0.0],
+                    };
+                    self.gpu.queue.write_buffer(&r3d.instance_buffer, slot as u64 * r3d.instance_stride, bytemuck::bytes_of(&u));
+                    order.push((d.handle, slot));
                 }
             }
             order
@@ -762,6 +788,24 @@ impl Renderer {
                             rpass.draw_indexed(0..mesh.index_count, 0, 0..1);
                             slot += 1;
                         }
+                    }
+                }
+                // See-through meshes last, over the finished solid scene:
+                // tested against its depth, blended, not written.
+                if !transparent_order.is_empty() {
+                    rpass.set_pipeline(&r3d.transparent_pipeline);
+                    rpass.set_bind_group(0, &self.camera_3d_bind_group, &[]);
+                    if let Some(sh) = self.shadow3d.as_ref() {
+                        rpass.set_bind_group(2, &sh.sample_bg, &[]);
+                    }
+                    rpass.set_bind_group(3, &r3d.lights_bg, &[]);
+                    for (handle, slot) in &transparent_order {
+                        let Some(mesh) = self.meshes.get(*handle) else { continue };
+                        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        let offset = *slot as u64 * r3d.instance_stride;
+                        rpass.set_bind_group(1, &r3d.instance_bg, &[offset as wgpu::DynamicOffset]);
+                        rpass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
                 }
             }

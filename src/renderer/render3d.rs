@@ -164,8 +164,18 @@ pub fn depth_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
+/// Depth for see-through meshes: tested against what's already drawn, so
+/// solid things in front hide them, but not written, so they don't hide
+/// each other or anything drawn after them.
+pub fn transparent_depth_state() -> Option<wgpu::DepthStencilState> {
+    depth_state().map(|d| wgpu::DepthStencilState { depth_write_enabled: false, ..d })
+}
+
 pub(super) struct Render3D {
     pub pipeline: wgpu::RenderPipeline,
+    /// The same, alpha-blended and not writing depth: for see-through
+    /// meshes, drawn after the solid ones, furthest first.
+    pub transparent_pipeline: wgpu::RenderPipeline,
     /// Ring of per-instance uniforms, read at a dynamic offset. One bind
     /// group serves every instance in the frame.
     pub instance_buffer: wgpu::Buffer,
@@ -277,8 +287,9 @@ impl Render3D {
             bind_group_layouts: &[camera_bgl, &instance_bgl, &shadow.sample_bgl, &lights_bgl],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("render3d_pipeline"),
+        let build = |label: &str, blend: Option<wgpu::BlendState>, depth_stencil: Option<wgpu::DepthStencilState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -291,11 +302,7 @@ impl Render3D {
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    // Opaque. Alpha blending on depth-tested geometry needs
-                    // back-to-front sorting to be correct, which nothing
-                    // here does yet — better to draw solid than to draw
-                    // wrong.
-                    blend: None,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -307,14 +314,22 @@ impl Render3D {
                 cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
-            depth_stencil: depth_state(),
+            depth_stencil,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
-        });
+        })
+        };
+        // Solid: no blending, since the solid meshes aren't sorted and
+        // blending them out of order would draw wrong.
+        let pipeline = build("render3d_pipeline", None, depth_state());
+        // See-through: blended, drawn after the solid meshes and sorted
+        // furthest first (`Renderer::draw_mesh_transparent`).
+        let transparent_pipeline = build("render3d_transparent_pipeline", Some(wgpu::BlendState::ALPHA_BLENDING), transparent_depth_state());
         (
             Self {
                 pipeline,
+                transparent_pipeline,
                 instance_buffer,
                 instance_bg,
                 instance_stride,
@@ -349,5 +364,16 @@ mod tests {
             three.format, two.format,
             "both pipelines share one depth attachment, so the formats must match",
         );
+    }
+
+    /// See-through meshes are hidden by solid ones in front, the same test
+    /// as solid meshes, but never hide anything themselves.
+    #[test]
+    fn see_through_meshes_test_depth_but_never_write_it() {
+        let solid = depth_state().expect("3D always has depth state");
+        let clear = transparent_depth_state().expect("and so does see-through");
+        assert!(!clear.depth_write_enabled);
+        assert_eq!(clear.depth_compare, solid.depth_compare);
+        assert_eq!(clear.format, solid.format);
     }
 }

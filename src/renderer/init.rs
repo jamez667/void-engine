@@ -382,6 +382,8 @@ impl Renderer {
             #[cfg(feature = "render3d")]
             pending_draws: Vec::new(),
             #[cfg(feature = "render3d")]
+            pending_transparent: Vec::new(),
+            #[cfg(feature = "render3d")]
             transient_handles: Vec::new(),
             #[cfg(feature = "render3d")]
             camera_3d: None,

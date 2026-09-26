@@ -126,6 +126,10 @@ pub struct Renderer {
     /// Per-frame draw list: which retained meshes to draw, and where.
     #[cfg(feature = "render3d")]
     pending_draws: Vec<mesh_store::MeshDraw>,
+    /// See-through meshes queued this frame: drawn after the solid ones,
+    /// furthest first. See [`Renderer::draw_mesh_transparent`].
+    #[cfg(feature = "render3d")]
+    pending_transparent: Vec<mesh_store::MeshDraw>,
     /// Handles issued by `draw_mesh_transient`, freed in `begin_frame`.
     /// They live in `meshes` like any other so there is one draw path,
     /// but they do not survive the frame that made them.
@@ -465,18 +469,43 @@ impl Renderer {
         if self.render3d.is_none() {
             return;
         }
-        if self.pending_draws.len() >= render3d::MAX_MESH_INSTANCES_PER_FRAME {
-            // Dropping is the lesser evil: the ring would otherwise wrap
-            // onto slot zero and draw every remaining mesh stacked at the
-            // first instance's transform, which looks like corruption
-            // rather than like a budget being hit.
-            log::warn!(
-                "[renderer] mesh instance cap ({}) reached; dropping further draws this frame",
-                render3d::MAX_MESH_INSTANCES_PER_FRAME,
-            );
+        if self.mesh_instances_full() {
             return;
         }
         self.pending_draws.push(draw);
+    }
+
+    /// Draw a retained mesh see-through: its colour's alpha (vertex colour
+    /// times `draw.color`) blends it over what's behind it.
+    ///
+    /// See-through meshes are drawn after all the solid ones, furthest
+    /// from the camera first, so they blend over each other in the right
+    /// order as long as they don't cut through one another. Solid meshes in
+    /// front hide them; they hide nothing, and cast no shadows.
+    #[cfg(feature = "render3d")]
+    pub fn draw_mesh_transparent(&mut self, draw: mesh_store::MeshDraw) {
+        if self.render3d.is_none() || self.mesh_instances_full() {
+            return;
+        }
+        self.pending_transparent.push(draw);
+    }
+
+    /// Whether this frame's instances fill the ring, solid and see-through
+    /// together. Warns when they do.
+    #[cfg(feature = "render3d")]
+    fn mesh_instances_full(&self) -> bool {
+        if self.pending_draws.len() + self.pending_transparent.len() < render3d::MAX_MESH_INSTANCES_PER_FRAME {
+            return false;
+        }
+        // Dropping is the lesser evil: the ring would otherwise wrap
+        // onto slot zero and draw every remaining mesh stacked at the
+        // first instance's transform, which looks like corruption
+        // rather than like a budget being hit.
+        log::warn!(
+            "[renderer] mesh instance cap ({}) reached; dropping further draws this frame",
+            render3d::MAX_MESH_INSTANCES_PER_FRAME,
+        );
+        true
     }
 
     /// Upload a mesh for this frame only and draw it at an offset.
