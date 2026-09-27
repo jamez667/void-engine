@@ -383,6 +383,8 @@ impl Renderer {
             #[cfg(feature = "render3d")]
             scene3d,
             #[cfg(feature = "render3d")]
+            light_3d: None,
+            #[cfg(feature = "render3d")]
             exposure_3d: 1.0,
             #[cfg(feature = "render3d")]
             tonemap_3d: false,

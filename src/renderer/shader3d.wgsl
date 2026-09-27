@@ -61,6 +61,13 @@ struct ShadowUniform {
     // What pushes swaying meshes aside: xyz = absolute world position,
     // w = reach in metres, 0 for an unused one.
     pushers: array<vec4<f32>, MAX_PUSHERS>,
+    // The light (`Light3D`): the directional light's colour and strength;
+    // the sky's ambient and the ambient strength; the ground's bounce and
+    // the wrap; the shadow tint and how far shade leans to it.
+    sun_colour: vec4<f32>,
+    sky_ambient: vec4<f32>,
+    ground_wrap: vec4<f32>,
+    shadow_tint: vec4<f32>,
 };
 
 const MAX_PUSHERS: u32 = 8u;
@@ -354,7 +361,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Interpolating unit normals across a triangle denormalises them, so
     // renormalise before the dot or shading drifts across large faces.
     var n = normalize(in.normal);
-    let ambient = shadow.light_dir_ambient.w;
 
     // Surface detail. The derivatives are taken out here, where control
     // flow is uniform, as WGSL requires; the branch below is on a uniform
@@ -380,11 +386,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Directional term, gated by the shadow map. Only the *direct* light
     // is shadowed: ambient and point lights are not, which is what keeps
     // a shadowed surface readable rather than black.
-    let lambert = max(dot(n, normalize(shadow.light_dir_ambient.xyz)), 0.0);
-    let direct = lambert * shadow_factor(in.world_pos);
-
-    let lit = ambient + (1.0 - ambient) * direct;
-    let shade = vec3<f32>(lit) + point_light_contribution(in.world_pos, n);
+    //
+    // The direct light, wrapped: at wrap 0 plain Lambert, higher and it
+    // reaches further round a form, so shapes turn softly.
+    let w = shadow.ground_wrap.w;
+    let diffuse = max((dot(n, normalize(shadow.light_dir_ambient.xyz)) + w) / (1.0 + w), 0.0);
+    let lit_by = shadow_factor(in.world_pos);
+    let direct = shadow.sun_colour.rgb * shadow.sun_colour.w * diffuse * lit_by;
+    // The ambient: the sky's colour on what faces up, the ground's bounce
+    // on what faces down, blended between; leaning to the shadow tint
+    // where the direct light doesn't reach, so shade is coloured, not grey.
+    var hemi = mix(shadow.ground_wrap.rgb, shadow.sky_ambient.rgb, n.z * 0.5 + 0.5) * shadow.sky_ambient.w;
+    let missed = 1.0 - lit_by * min(diffuse, 1.0);
+    hemi = hemi * mix(vec3<f32>(1.0), shadow.shadow_tint.rgb, missed * shadow.shadow_tint.w);
+    let shade = hemi + direct + point_light_contribution(in.world_pos, n);
 
     return vec4<f32>(colour * shade, in.color.a);
 }

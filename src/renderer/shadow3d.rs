@@ -86,6 +86,17 @@ pub(super) struct ShadowUniform {
     /// What parts swaying meshes: absolute position and reach (`w`, 0 for
     /// none).
     pub pushers: [[f32; 4]; MAX_PUSHERS],
+    /// The directional light's colour (rgb) and strength (w).
+    pub sun_colour: [f32; 4],
+    /// The ambient from the sky above (rgb), and the ambient's strength
+    /// (w).
+    pub sky_ambient: [f32; 4],
+    /// The ambient bounced up from the ground (rgb), and the wrap (w): how
+    /// far round a surface the direct light reaches, 0 for plain Lambert.
+    pub ground_wrap: [f32; 4],
+    /// What the ambient leans towards where the direct light doesn't reach
+    /// (rgb), and how far (w).
+    pub shadow_tint: [f32; 4],
 }
 
 /// How many things can push swaying meshes aside at once. Matches
@@ -433,6 +444,41 @@ mod tests {
     fn the_shadow_uniform_needs_no_trailing_padding() {
         let size = std::mem::size_of::<ShadowUniform>();
         assert_eq!(size % 16, 0, "ShadowUniform is {size} bytes, not a multiple of 16");
-        assert_eq!(size, 240, "4x4 matrix (64) + three vec4s (48) + 8 pushers (128)");
+        assert_eq!(size, 304, "4x4 matrix (64) + three vec4s (48) + 8 pushers (128) + four light vec4s (64)");
+    }
+}
+
+/// The 3D scene's light (`Renderer::set_light_3d`): a coloured directional
+/// light, a hemisphere ambient (sky from above, the ground's bounce from
+/// below), a wrap that softens where light turns to shade, and a tint the
+/// shade leans towards. Colours are linear, and may go past 1 in a
+/// high-range scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light3D {
+    pub sun_colour: [f32; 3],
+    pub sun_strength: f32,
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+    pub ambient: f32,
+    pub wrap: f32,
+    pub shadow_tint: [f32; 3],
+    pub tint_amount: f32,
+}
+
+impl Light3D {
+    /// The light a scene gets that's only set an ambient level: white,
+    /// grey, no wrap or tint, which shades exactly as the old
+    /// `ambient + (1 - ambient) * direct` did.
+    pub fn plain(ambient: f32) -> Self {
+        Self { sun_colour: [1.0; 3], sun_strength: 1.0 - ambient, sky: [1.0; 3], ground: [1.0; 3], ambient, wrap: 0.0, shadow_tint: [1.0; 3], tint_amount: 0.0 }
+    }
+
+    /// Its four uniform blocks.
+    pub fn blocks(&self) -> [[f32; 4]; 4] {
+        let [r, g, b] = self.sun_colour;
+        let [sr, sg, sb] = self.sky;
+        let [gr, gg, gb] = self.ground;
+        let [tr, tg, tb] = self.shadow_tint;
+        [[r, g, b, self.sun_strength], [sr, sg, sb, self.ambient], [gr, gg, gb, self.wrap], [tr, tg, tb, self.tint_amount]]
     }
 }

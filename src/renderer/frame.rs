@@ -280,12 +280,17 @@ impl Renderer {
 
                 let d = dir.normalize_or_zero();
                 let eye = self.camera_3d.as_ref().map_or(glam::Vec3::ZERO, |c| c.position.as_vec3());
+                let light = self.light_3d.unwrap_or_else(|| super::shadow3d::Light3D::plain(self.ambient_3d)).blocks();
                 let u = super::shadow3d::ShadowUniform {
                     light_view_proj: m.to_cols_array_2d(),
                     light_dir_ambient: [d.x, d.y, d.z, self.ambient_3d],
                     eye: [eye.x, eye.y, eye.z, 0.0],
                     wind: self.wind_3d,
                     pushers: self.pushers_3d,
+                    sun_colour: light[0],
+                    sky_ambient: light[1],
+                    ground_wrap: light[2],
+                    shadow_tint: light[3],
                 };
                 self.gpu
                     .queue

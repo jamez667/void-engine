@@ -124,6 +124,10 @@ pub struct Renderer {
     /// (`scene3d`). `None` on a zero-size surface: 3D then draws nothing.
     #[cfg(feature = "render3d")]
     scene3d: Option<scene3d::Scene3D>,
+    /// The scene's light, if it's been set; else a plain white light over
+    /// `ambient_3d`.
+    #[cfg(feature = "render3d")]
+    light_3d: Option<shadow3d::Light3D>,
     /// The resolve's exposure, and whether it tone maps (ACES).
     #[cfg(feature = "render3d")]
     exposure_3d: f32,
@@ -437,6 +441,21 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn set_ambient_3d(&mut self, ambient: f32) {
         self.ambient_3d = ambient.clamp(0.0, 1.0);
+    }
+
+    /// The 3D scene's light: a coloured directional light (the sun's
+    /// direction is still `set_sun_3d`'s), a hemisphere ambient, a wrap
+    /// and a shadow tint. Until it's set, a scene is lit plain white over
+    /// `set_ambient_3d`'s level, as it always was.
+    #[cfg(feature = "render3d")]
+    pub fn set_light_3d(&mut self, light: shadow3d::Light3D) {
+        self.light_3d = Some(light);
+    }
+
+    /// Back to the plain white light over the ambient level.
+    #[cfg(feature = "render3d")]
+    pub fn clear_light_3d(&mut self) {
+        self.light_3d = None;
     }
 
     /// The 3D scene's exposure (1 leaves it as drawn), and whether its

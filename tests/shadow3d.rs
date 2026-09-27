@@ -61,6 +61,10 @@ struct ShadowUniform {
     eye: [f32; 4],
     wind: [f32; 4],
     pushers: [[f32; 4]; 8],
+    sun_colour: [f32; 4],
+    sky_ambient: [f32; 4],
+    ground_wrap: [f32; 4],
+    shadow_tint: [f32; 4],
 }
 
 #[repr(C)]
@@ -238,6 +242,11 @@ fn render(gpu: &Gpu, floor: &Mesh3D, caster: Option<&Mesh3D>, cam: &Camera3D) ->
         eye: [0.0; 4],
         wind: [1.0, 0.0, 0.0, 0.0],
         pushers: [[0.0; 4]; 8],
+        // The plain light over ambient 0.25 (`Light3D::plain`): the old shading.
+        sun_colour: [1.0, 1.0, 1.0, 0.75],
+        sky_ambient: [1.0, 1.0, 1.0, 0.25],
+        ground_wrap: [1.0, 1.0, 1.0, 0.0],
+        shadow_tint: [1.0, 1.0, 1.0, 0.0],
     };
     let shadow_ubuf = gpu
         .device
