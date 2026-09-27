@@ -803,23 +803,19 @@ impl Renderer {
                     }
                     _ => false,
                 };
+                // Bloom: light over the threshold spilling round itself.
+                let bloom = match self.bloom_3d {
+                    Some((strength, threshold)) if strength > 0.0 => {
+                        scene.write_bloom(&self.gpu.queue, &super::scene3d::BloomUniform { params: [threshold, threshold * 0.5, 0.0, 0.0] });
+                        scene.draw_bloom(&mut encoder);
+                        strength
+                    }
+                    _ => 0.0,
+                };
                 scene.write_uniforms(&self.gpu.queue, &super::scene3d::ResolveUniform {
-                    exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, if rays_on { 1.0 } else { 0.0 }, 0.0],
+                    exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, if rays_on { 1.0 } else { 0.0 }, bloom],
                 });
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene3d_resolve"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(&scene.resolve_pipeline);
-                rp.set_bind_group(0, scene.resolve_bg(), &[]);
-                rp.draw(0..3, 0..1);
+                scene.resolve(&mut encoder, &view);
                 true
             }
             _ => false,

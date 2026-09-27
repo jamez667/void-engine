@@ -136,6 +136,9 @@ pub struct Renderer {
     /// The fog, if the game's set one.
     #[cfg(feature = "render3d")]
     fog_3d: Option<shadow3d::Fog>,
+    /// Bloom's strength and the brightness it starts at, if it's on.
+    #[cfg(feature = "render3d")]
+    bloom_3d: Option<(f32, f32)>,
     #[cfg(feature = "render3d")]
     sky_pass: sky3d::SkyPass,
     /// The resolve's exposure, and whether it tone maps (ACES).
@@ -485,6 +488,13 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn clear_fog_3d(&mut self) {
         self.fog_3d = None;
+    }
+
+    /// Bloom: light brighter than `threshold` spilling softly round itself,
+    /// added at `strength` (0 for none). Off until it's set.
+    #[cfg(feature = "render3d")]
+    pub fn set_bloom_3d(&mut self, strength: f32, threshold: f32) {
+        self.bloom_3d = Some((strength.max(0.0), threshold.max(0.0)));
     }
 
     /// Back to the plain white light over the ambient level.
