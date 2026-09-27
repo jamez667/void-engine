@@ -433,6 +433,6 @@ mod tests {
     fn the_shadow_uniform_needs_no_trailing_padding() {
         let size = std::mem::size_of::<ShadowUniform>();
         assert_eq!(size % 16, 0, "ShadowUniform is {size} bytes, not a multiple of 16");
-        assert_eq!(size, 96, "4x4 matrix (64) + two vec4s (32)");
+        assert_eq!(size, 240, "4x4 matrix (64) + three vec4s (48) + 8 pushers (128)");
     }
 }
