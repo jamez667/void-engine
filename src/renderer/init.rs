@@ -274,7 +274,7 @@ impl Renderer {
             (Some(r), Some(s))
         };
         #[cfg(feature = "render3d")]
-        let scene3d = super::scene3d::Scene3D::new(&gpu.device, gpu.format, gpu.surface_config.width, gpu.surface_config.height, depth.as_ref().map(|d| &d.view));
+        let scene3d = super::scene3d::Scene3D::new(&gpu.device, &gpu.queue, gpu.format, gpu.surface_config.width, gpu.surface_config.height, depth.as_ref().map(|d| &d.view));
         #[cfg(feature = "render3d")]
         let sky_pass = super::sky3d::SkyPass::new(&gpu.device, super::scene3d::HDR_FORMAT);
 
@@ -392,6 +392,8 @@ impl Renderer {
             fog_3d: None,
             #[cfg(feature = "render3d")]
             bloom_3d: None,
+            #[cfg(feature = "render3d")]
+            grade_3d: None,
             #[cfg(feature = "render3d")]
             sky_pass,
             #[cfg(feature = "render3d")]

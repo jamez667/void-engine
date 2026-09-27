@@ -173,6 +173,12 @@ impl Renderer {
         };
         let view = surface_tex.texture.create_view(&Default::default());
 
+        // The grade's tables, rebaked if the looks have changed.
+        #[cfg(feature = "render3d")]
+        if let (Some(scene), Some((a, b, _))) = (self.scene3d.as_mut(), self.grade_3d.as_ref()) {
+            scene.set_grades(&self.gpu.queue, a, b);
+        }
+
         let cam_with_shake = Camera2D {
             position: self.camera.position + self.shake_offset,
             zoom: self.camera.zoom,
@@ -814,6 +820,10 @@ impl Renderer {
                 };
                 scene.write_uniforms(&self.gpu.queue, &super::scene3d::ResolveUniform {
                     exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, if rays_on { 1.0 } else { 0.0 }, bloom],
+                    grade: match self.grade_3d {
+                        Some((_, _, t)) => [t, 1.0, 0.0, 0.0],
+                        None => [0.0; 4],
+                    },
                 });
                 scene.resolve(&mut encoder, &view);
                 true

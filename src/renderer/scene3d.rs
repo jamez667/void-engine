@@ -31,6 +31,9 @@ pub struct ResolveUniform {
     /// x: exposure, y: tone map (0 off, 1 ACES), z: god rays (0 off, 1 on),
     /// w: bloom's strength (0 off).
     pub exposure_tonemap: [f32; 4],
+    /// x: how far from the first grade to the second (0 to 1), y: graded
+    /// (0 off, 1 on).
+    pub grade: [f32; 4],
 }
 
 /// The god rays' settings (`godray3d.wgsl` `Rays`).
@@ -113,7 +116,7 @@ struct Groups {
     up: Vec<wgpu::BindGroup>,
 }
 
-fn groups(device: &wgpu::Device, l: &Layouts, t: &Targets, depth: Option<&wgpu::TextureView>) -> Groups {
+fn groups(device: &wgpu::Device, l: &Layouts, t: &Targets, luts: &[super::grade3d::LutTexture; 2], depth: Option<&wgpu::TextureView>) -> Groups {
     let source = |label: &str, buf: &wgpu::Buffer, view: &wgpu::TextureView| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
@@ -135,6 +138,8 @@ fn groups(device: &wgpu::Device, l: &Layouts, t: &Targets, depth: Option<&wgpu::
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&l.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.rays_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.bloom[0].1) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&luts[0].view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&luts[1].view) },
             ],
         }),
         mask: source("scene3d_rays_mask_bg", &l.rays_uniform, &t.hdr_view),
@@ -154,6 +159,8 @@ fn groups(device: &wgpu::Device, l: &Layouts, t: &Targets, depth: Option<&wgpu::
 
 pub struct Scene3D {
     targets: Targets,
+    /// The two grades' tables the resolve blends between.
+    luts: [super::grade3d::LutTexture; 2],
     layouts: Layouts,
     groups: Groups,
     resolve_pipeline: wgpu::RenderPipeline,
@@ -178,6 +185,15 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    }
+}
+
+fn lut_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
         count: None,
     }
 }
@@ -231,7 +247,7 @@ fn pass(encoder: &mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureVie
 impl Scene3D {
     /// The targets, rays, bloom and the resolve into `surface_format`,
     /// reading `depth` for the open sky. `None` on a zero-size surface.
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, width: u32, height: u32, depth: Option<&wgpu::TextureView>) -> Option<Self> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, width: u32, height: u32, depth: Option<&wgpu::TextureView>) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -246,7 +262,7 @@ impl Scene3D {
             }),
             resolve: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("scene3d_resolve_bgl"),
-                entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2), texture_entry(3), texture_entry(4)],
+                entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2), texture_entry(3), texture_entry(4), lut_entry(5), lut_entry(6)],
             }),
             source: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene3d_source_bgl"), entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2)] }),
             depth: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -276,8 +292,9 @@ impl Scene3D {
         let down_pipeline = fullscreen(device, "scene3d_bloom_down", &[&layouts.source], &bloom_shader, "vs_bloom", "fs_down", HDR_FORMAT, None);
         let up_pipeline = fullscreen(device, "scene3d_bloom_up", &[&layouts.source], &bloom_shader, "vs_bloom", "fs_up", HDR_FORMAT, add);
         let targets = Targets::new(device, width, height);
-        let groups = groups(device, &layouts, &targets, depth);
-        Some(Self { targets, layouts, groups, resolve_pipeline, mask_pipeline, march_pipeline, prefilter_pipeline, down_pipeline, up_pipeline })
+        let luts = [super::grade3d::LutTexture::new(device, queue), super::grade3d::LutTexture::new(device, queue)];
+        let groups = groups(device, &layouts, &targets, &luts, depth);
+        Some(Self { targets, luts, layouts, groups, resolve_pipeline, mask_pipeline, march_pipeline, prefilter_pipeline, down_pipeline, up_pipeline })
     }
 
     /// The targets at a new size, and the bind groups onto them (and onto
@@ -287,7 +304,7 @@ impl Scene3D {
             return;
         }
         self.targets = Targets::new(device, width, height);
-        self.groups = groups(device, &self.layouts, &self.targets, depth);
+        self.groups = groups(device, &self.layouts, &self.targets, &self.luts, depth);
     }
 
     pub fn hdr_view(&self) -> &wgpu::TextureView {
@@ -320,6 +337,12 @@ impl Scene3D {
     /// The resolve into `view` (the swapchain).
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         pass(encoder, "scene3d_resolve", view, true, &self.resolve_pipeline, &[&self.groups.resolve]);
+    }
+
+    /// The two grades' tables, rebaked if they've changed.
+    pub fn set_grades(&mut self, queue: &wgpu::Queue, a: &super::grade3d::Grade, b: &super::grade3d::Grade) {
+        self.luts[0].set(queue, a);
+        self.luts[1].set(queue, b);
     }
 
     pub fn write_uniforms(&self, queue: &wgpu::Queue, u: &ResolveUniform) {

@@ -7,6 +7,8 @@ struct Resolve {
     // x: exposure, y: tone map (0 off, 1 ACES), z: god rays (0 off, 1 on),
     // w: bloom's strength (0 off).
     exposure_tonemap: vec4<f32>,
+    // x: how far from the first grade to the second, y: graded (0 off).
+    grade: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Resolve;
@@ -14,6 +16,9 @@ struct Resolve {
 @group(0) @binding(2) var scene_sampler: sampler;
 @group(0) @binding(3) var rays: texture_2d<f32>;
 @group(0) @binding(4) var bloom: texture_2d<f32>;
+// The two grades' 32³ tables (`grade3d`).
+@group(0) @binding(5) var lut_a: texture_3d<f32>;
+@group(0) @binding(6) var lut_b: texture_3d<f32>;
 
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -54,6 +59,13 @@ fn fs_resolve(in: Out) -> @location(0) vec4<f32> {
     var col = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
     if (u.exposure_tonemap.y > 0.5) {
         col = aces(hdr);
+    }
+    // The grade: the tone-mapped colour looked up in both tables (at their
+    // texel centres), blended.
+    let coord = col * (31.0 / 32.0) + vec3<f32>(0.5 / 32.0);
+    let graded = mix(textureSample(lut_a, scene_sampler, coord).rgb, textureSample(lut_b, scene_sampler, coord).rgb, u.grade.x);
+    if (u.grade.y > 0.5) {
+        col = graded;
     }
     return vec4<f32>(col, 1.0);
 }

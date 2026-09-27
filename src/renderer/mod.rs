@@ -31,6 +31,8 @@ pub mod shadow3d;
 pub mod scene3d;
 #[cfg(feature = "render3d")]
 pub mod sky3d;
+#[cfg(feature = "render3d")]
+pub mod grade3d;
 mod postprocess;
 /// Public because the depth format and the main pipeline's depth state are
 /// what any future 3D pipeline must match to share the main pass. The
@@ -139,6 +141,9 @@ pub struct Renderer {
     /// Bloom's strength and the brightness it starts at, if it's on.
     #[cfg(feature = "render3d")]
     bloom_3d: Option<(f32, f32)>,
+    /// The colour grade: two looks and how far from one to the other.
+    #[cfg(feature = "render3d")]
+    grade_3d: Option<(grade3d::Grade, grade3d::Grade, f32)>,
     #[cfg(feature = "render3d")]
     sky_pass: sky3d::SkyPass,
     /// The resolve's exposure, and whether it tone maps (ACES).
@@ -287,7 +292,7 @@ impl Renderer {
             #[cfg(feature = "render3d")]
             match self.scene3d.as_mut() {
                 Some(s) => s.resize(&self.gpu.device, width, height, self.depth.as_ref().map(|d| &d.view)),
-                None => self.scene3d = scene3d::Scene3D::new(&self.gpu.device, self.gpu.format, width, height, self.depth.as_ref().map(|d| &d.view)),
+                None => self.scene3d = scene3d::Scene3D::new(&self.gpu.device, &self.gpu.queue, self.gpu.format, width, height, self.depth.as_ref().map(|d| &d.view)),
             }
             if self.depth.is_none() {
                 log::warn!("[renderer] depth buffer unavailable after resize");
@@ -488,6 +493,13 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn clear_fog_3d(&mut self) {
         self.fog_3d = None;
+    }
+
+    /// The colour grade after the tone map: `a` blended towards `b` by `t`
+    /// (0 to 1), so one look eases into another. None until it's set.
+    #[cfg(feature = "render3d")]
+    pub fn set_grade(&mut self, a: grade3d::Grade, b: grade3d::Grade, t: f32) {
+        self.grade_3d = Some((a, b, t.clamp(0.0, 1.0)));
     }
 
     /// Bloom: light brighter than `threshold` spilling softly round itself,
