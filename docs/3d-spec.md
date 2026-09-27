@@ -645,3 +645,41 @@ Each fix is guarded by a test verified to fail when the fix is reverted, and
 `crates3d --verify` now asserts resting height, zero overlap and that every
 crate sleeps — it fails with the exact 0.079 m sinking when the manifold is
 reverted.
+
+## 10. The 3D frame's passes, as built (2026-09-27)
+
+When a frame has 3D in it (meshes queued, or a sky set), `end_frame` runs:
+
+1. **`shadow3d_pass`:** depth only, from the directional light, as before.
+2. **`scene3d_pass`:** into the scene's own `Rgba16Float` target (`scene3d::HDR_FORMAT`), with the depth buffer:
+   - the **sky** first (`sky3d`, `sky.wgsl` with `sky_fn.wgsl` in front), a fullscreen triangle at the far plane that tests always and writes no depth;
+   - then the solid meshes;
+   - then the see-through ones.
+
+   The 3D pipelines target this format, not the swapchain's.
+3. **God rays** (`godray3d.wgsl`, when the sky asks for them and the light's on screen), at half resolution:
+   - a mask of the open sky (depth at the far plane, read from the depth buffer, which is now `TEXTURE_BINDING`) that's bright near the light;
+   - then a 48-tap march back towards the light.
+4. **Bloom** (`bloom3d.wgsl`, when set): a soft-knee threshold into the half-size level, down to a sixteenth, and back up, adding each level onto the one above.
+5. **The resolve** (`resolve.wgsl`) into the swapchain:
+   - scene, plus rays, plus bloom × strength;
+   - × exposure;
+   - the ACES tone map, if on;
+   - the grade (two 32³ tables from `grade3d::Grade`, blended), if set.
+6. **`main_pass`:** the 2D batch and its composites, **loading** what the resolve wrote, so the HUD is never exposed, tone mapped or graded.
+
+With no 3D the frame is as before: the main pass clears the swapchain and draws the 2D batch.
+
+**The shader's light** (`shader3d.wgsl`, `ShadowUniform`):
+- **Light:** a coloured directional light (`Light3D`), a hemisphere ambient (sky above, ground bounce below), a wrapped diffuse and a shadow tint. Unset, `Light3D::plain` over `ambient_3d` shades exactly as the old `ambient + (1 − ambient) × lambert`.
+- **Fog** (`Fog`): it fades into the sky's air (`sky_air` in `sky_fn.wgsl`). There's no fog without a sky. `detail.w = 1` on see-through instances opts them out.
+
+**The API:**
+- `set_light_3d` / `clear_light_3d`
+- `set_sky` / `clear_sky`
+- `set_fog_3d` / `clear_fog_3d`
+- `set_bloom_3d`
+- `set_grade`
+- `set_exposure_3d`
+
+Everything new is off until set, so a 3D scene that sets none of it draws as it did (clamped, not tone mapped).
