@@ -283,8 +283,8 @@ impl Renderer {
             // So is the 3D scene's target.
             #[cfg(feature = "render3d")]
             match self.scene3d.as_mut() {
-                Some(s) => s.resize(&self.gpu.device, width, height),
-                None => self.scene3d = scene3d::Scene3D::new(&self.gpu.device, self.gpu.format, width, height),
+                Some(s) => s.resize(&self.gpu.device, width, height, self.depth.as_ref().map(|d| &d.view)),
+                None => self.scene3d = scene3d::Scene3D::new(&self.gpu.device, self.gpu.format, width, height, self.depth.as_ref().map(|d| &d.view)),
             }
             if self.depth.is_none() {
                 log::warn!("[renderer] depth buffer unavailable after resize");

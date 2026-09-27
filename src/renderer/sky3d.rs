@@ -42,6 +42,9 @@ pub struct Sky {
     pub cloud_cover: f32,
     pub cloud_time: f32,
     pub wind: Vec2,
+    /// How strong the god rays are: shafts from the sun while it's up, from
+    /// the moon at night. 0 for none.
+    pub rays: f32,
 }
 
 #[repr(C)]

@@ -758,7 +758,7 @@ impl Renderer {
                     let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("scene3d_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &scene.hdr_view,
+                            view: scene.hdr_view(),
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.02, b: 0.05, a: 1.0 }),
@@ -777,8 +777,34 @@ impl Renderer {
                     }
                     self.draw_scene_3d(&mut spass, r3d, &mesh_order, &transparent_order);
                 }
+                // God rays: from the sun while it's up, else the moon, if it's
+                // on screen ahead of the camera.
+                let rays_on = match (self.sky_3d.as_ref(), self.camera_3d.as_ref()) {
+                    (Some(sky), Some(cam)) if sky.rays > 0.0 => {
+                        let (dir, colour, threshold) = if sky.sun_dir.z > -0.03 {
+                            (sky.sun_dir, sky.sun_colour, 1.2)
+                        } else {
+                            (sky.moon_dir, [sky.moon_colour[0] * 0.6, sky.moon_colour[1] * 0.6, sky.moon_colour[2] * 0.6], 0.4)
+                        };
+                        let vp = glam::Mat4::from_cols_array_2d(&cam.build_uniform().view_proj);
+                        let clip = vp * dir.normalize_or_zero().extend(0.0);
+                        if clip.w > 0.0 {
+                            let ndc = clip.truncate().truncate() / clip.w;
+                            let fade = (1.6 - ndc.x.abs().max(ndc.y.abs())).clamp(0.0, 1.0);
+                            scene.write_rays(&self.gpu.queue, &super::scene3d::RaysUniform {
+                                light: [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, sky.rays, fade],
+                                colour: [colour[0], colour[1], colour[2], threshold],
+                                params: [0.955, 0.85, 0.06, 0.0],
+                            });
+                            fade > 0.0 && scene.draw_rays(&mut encoder)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
                 scene.write_uniforms(&self.gpu.queue, &super::scene3d::ResolveUniform {
-                    exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, 0.0, 0.0],
+                    exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, if rays_on { 1.0 } else { 0.0 }, 0.0],
                 });
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene3d_resolve"),
@@ -792,7 +818,7 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
                 rp.set_pipeline(&scene.resolve_pipeline);
-                rp.set_bind_group(0, &scene.bg, &[]);
+                rp.set_bind_group(0, scene.resolve_bg(), &[]);
                 rp.draw(0..3, 0..1);
                 true
             }
