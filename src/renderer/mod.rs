@@ -27,6 +27,8 @@ pub mod mesh_store;
 /// Directional shadow mapping for the 3D path. Feature `render3d`.
 #[cfg(feature = "render3d")]
 pub mod shadow3d;
+#[cfg(feature = "render3d")]
+pub mod scene3d;
 mod postprocess;
 /// Public because the depth format and the main pipeline's depth state are
 /// what any future 3D pipeline must match to share the main pass. The
@@ -118,6 +120,15 @@ pub struct Renderer {
     /// render-pass clear.
     #[cfg(feature = "render3d")]
     ambient_3d: f32,
+    /// The 3D scene's high-range target and its resolve to the swapchain
+    /// (`scene3d`). `None` on a zero-size surface: 3D then draws nothing.
+    #[cfg(feature = "render3d")]
+    scene3d: Option<scene3d::Scene3D>,
+    /// The resolve's exposure, and whether it tone maps (ACES).
+    #[cfg(feature = "render3d")]
+    exposure_3d: f32,
+    #[cfg(feature = "render3d")]
+    tonemap_3d: bool,
     /// The wind swaying meshes bend in: way, strength, and seconds.
     #[cfg(feature = "render3d")]
     wind_3d: [f32; 4],
@@ -255,6 +266,12 @@ impl Renderer {
             // the colour targets or the main pass would fail validation
             // with a size mismatch against the swapchain view.
             self.depth = DepthBuffer::new(&self.gpu.device, width, height);
+            // So is the 3D scene's target.
+            #[cfg(feature = "render3d")]
+            match self.scene3d.as_mut() {
+                Some(s) => s.resize(&self.gpu.device, width, height),
+                None => self.scene3d = scene3d::Scene3D::new(&self.gpu.device, self.gpu.format, width, height),
+            }
             if self.depth.is_none() {
                 log::warn!("[renderer] depth buffer unavailable after resize");
             }
@@ -420,6 +437,15 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn set_ambient_3d(&mut self, ambient: f32) {
         self.ambient_3d = ambient.clamp(0.0, 1.0);
+    }
+
+    /// The 3D scene's exposure (1 leaves it as drawn), and whether its
+    /// resolve tone maps it with the ACES filmic curve. Off by default, so
+    /// a scene draws as it always has, clamped at white.
+    #[cfg(feature = "render3d")]
+    pub fn set_exposure_3d(&mut self, exposure: f32, tonemap: bool) {
+        self.exposure_3d = exposure.max(0.0);
+        self.tonemap_3d = tonemap;
     }
 
     /// Add a point light for this frame.

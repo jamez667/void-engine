@@ -119,9 +119,9 @@ impl DepthBuffer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            // No TEXTURE_BINDING: nothing samples depth yet. A 3D shadow
-            // pass would add it here.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Sampled after the 3D scene pass, by passes that need to know
+            // where the open sky is (god rays).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());

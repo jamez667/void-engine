@@ -714,6 +714,55 @@ impl Renderer {
             }
         }
 
+        // The 3D scene, into its own high-range target, then resolved into
+        // the swapchain (`scene3d`). The main pass below then draws only
+        // the 2D batch, over what the resolve wrote, so the HUD is never
+        // exposed or tone mapped. A frame with no 3D skips both, and the
+        // main pass clears the swapchain itself as it always has.
+        #[cfg(feature = "render3d")]
+        let scene_drawn = match (self.scene3d.as_ref(), self.render3d.as_ref()) {
+            (Some(scene), Some(r3d)) if !self.pending_draws.is_empty() || !transparent_order.is_empty() => {
+                {
+                    let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene3d_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &scene.hdr_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.02, b: 0.05, a: 1.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: self.depth.as_ref().map(|d| d.attachment()),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    self.draw_scene_3d(&mut spass, r3d, &mesh_order, &transparent_order);
+                }
+                scene.write_uniforms(&self.gpu.queue, &super::scene3d::ResolveUniform {
+                    exposure_tonemap: [self.exposure_3d, if self.tonemap_3d { 1.0 } else { 0.0 }, 0.0, 0.0],
+                });
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene3d_resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(&scene.resolve_pipeline);
+                rp.set_bind_group(0, &scene.bg, &[]);
+                rp.draw(0..3, 0..1);
+                true
+            }
+            _ => false,
+        };
+        #[cfg(not(feature = "render3d"))]
+        let scene_drawn = false;
+
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -721,12 +770,17 @@ impl Renderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.02,
-                            g: 0.02,
-                            b: 0.05,
-                            a: 1.0,
-                        }),
+                        // Over the resolved 3D scene, when there is one.
+                        load: if scene_drawn {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.02,
+                                g: 0.02,
+                                b: 0.05,
+                                a: 1.0,
+                            })
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -740,77 +794,6 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            // 3D geometry first: it is opaque and depth-tested, so laying
-            // it down before the 2D batch lets the alpha-blended 2D
-            // primitives composite over a finished scene. Drawing it after
-            // would blend 3D over 2D in whatever order the meshes happened
-            // to be queued.
-            #[cfg(feature = "render3d")]
-            if let Some(r3d) = self.render3d.as_ref() {
-                if !self.pending_draws.is_empty() {
-                    rpass.set_pipeline(&r3d.pipeline);
-                    // The *3D* camera, not the shared one. The 2D batch
-                    // drawn later in this same pass binds its own, which
-                    // is what lets a HUD composite over the scene.
-                    rpass.set_bind_group(0, &self.camera_3d_bind_group, &[]);
-                    // Shadow map at 2, point lights at 3. Both are
-                    // frame-constant, so they bind once outside the loop.
-                    if let Some(sh) = self.shadow3d.as_ref() {
-                        rpass.set_bind_group(2, &sh.sample_bg, &[]);
-                    }
-                    rpass.set_bind_group(3, &r3d.lights_bg, &[]);
-
-                    // `mesh_order` was produced by the same grouping that
-                    // filled the instance ring above, so walking it here
-                    // keeps slot N holding instance N. Regrouping instead
-                    // of reusing it would be a bug: `HashMap` iteration
-                    // order is not stable between two traversals.
-                    let mut slot = 0u32;
-                    for (handle, count) in &mesh_order {
-                        let Some(mesh) = self.meshes.get(*handle) else {
-                            // A stale handle draws nothing. Still advance
-                            // the ring, or every later instance would read
-                            // the wrong slot.
-                            slot += *count;
-                            continue;
-                        };
-                        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        for _ in 0..*count {
-                            let offset = slot as u64 * r3d.instance_stride;
-                            rpass.set_bind_group(
-                                1,
-                                &r3d.instance_bg,
-                                &[offset as wgpu::DynamicOffset],
-                            );
-                            rpass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                            slot += 1;
-                        }
-                    }
-                }
-                // See-through meshes last, over the finished solid scene:
-                // tested against its depth, blended, not written.
-                if !transparent_order.is_empty() {
-                    rpass.set_pipeline(&r3d.transparent_pipeline);
-                    rpass.set_bind_group(0, &self.camera_3d_bind_group, &[]);
-                    if let Some(sh) = self.shadow3d.as_ref() {
-                        rpass.set_bind_group(2, &sh.sample_bg, &[]);
-                    }
-                    rpass.set_bind_group(3, &r3d.lights_bg, &[]);
-                    for (handle, slot) in &transparent_order {
-                        let Some(mesh) = self.meshes.get(*handle) else { continue };
-                        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        let offset = *slot as u64 * r3d.instance_stride;
-                        rpass.set_bind_group(1, &r3d.instance_bg, &[offset as wgpu::DynamicOffset]);
-                        rpass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                    }
-                }
-            }
 
             // The main batch is drawn in ranges separated by composite
             // steps. Each split names an index in the main batch AND a
@@ -1022,5 +1005,81 @@ impl Renderer {
             }
             self.screenshot_data = Some(ScreenshotData { pixels, width: w, height: h });
         }
+    }
+}
+
+impl super::Renderer {
+    /// The 3D geometry into `pass`: the solid meshes in the order the
+    /// instance ring was filled, then the see-through ones over them,
+    /// tested against depth, blended, not written.
+    #[cfg(feature = "render3d")]
+    fn draw_scene_3d<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        r3d: &'a super::render3d::Render3D,
+        mesh_order: &[(super::mesh_store::MeshHandle, u32)],
+        transparent_order: &[(super::mesh_store::MeshHandle, u32)],
+    ) {
+                if !self.pending_draws.is_empty() {
+                    pass.set_pipeline(&r3d.pipeline);
+                    // The *3D* camera, not the 2D one: the 2D batch binds
+                    // its own in the main pass, over the resolved scene.
+                    pass.set_bind_group(0, &self.camera_3d_bind_group, &[]);
+                    // Shadow map at 2, point lights at 3. Both are
+                    // frame-constant, so they bind once outside the loop.
+                    if let Some(sh) = self.shadow3d.as_ref() {
+                        pass.set_bind_group(2, &sh.sample_bg, &[]);
+                    }
+                    pass.set_bind_group(3, &r3d.lights_bg, &[]);
+
+                    // `mesh_order` was produced by the same grouping that
+                    // filled the instance ring above, so walking it here
+                    // keeps slot N holding instance N. Regrouping instead
+                    // of reusing it would be a bug: `HashMap` iteration
+                    // order is not stable between two traversals.
+                    let mut slot = 0u32;
+                    for (handle, count) in mesh_order {
+                        let Some(mesh) = self.meshes.get(*handle) else {
+                            // A stale handle draws nothing. Still advance
+                            // the ring, or every later instance would read
+                            // the wrong slot.
+                            slot += *count;
+                            continue;
+                        };
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        for _ in 0..*count {
+                            let offset = slot as u64 * r3d.instance_stride;
+                            pass.set_bind_group(
+                                1,
+                                &r3d.instance_bg,
+                                &[offset as wgpu::DynamicOffset],
+                            );
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            slot += 1;
+                        }
+                    }
+                }
+                // See-through meshes last, over the finished solid scene:
+                // tested against its depth, blended, not written.
+                if !transparent_order.is_empty() {
+                    pass.set_pipeline(&r3d.transparent_pipeline);
+                    pass.set_bind_group(0, &self.camera_3d_bind_group, &[]);
+                    if let Some(sh) = self.shadow3d.as_ref() {
+                        pass.set_bind_group(2, &sh.sample_bg, &[]);
+                    }
+                    pass.set_bind_group(3, &r3d.lights_bg, &[]);
+                    for (handle, slot) in transparent_order {
+                        let Some(mesh) = self.meshes.get(*handle) else { continue };
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        let offset = *slot as u64 * r3d.instance_stride;
+                        pass.set_bind_group(1, &r3d.instance_bg, &[offset as wgpu::DynamicOffset]);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
     }
 }

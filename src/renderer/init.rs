@@ -268,10 +268,13 @@ impl Renderer {
         // it allocates no textures, so there is nothing to fail.
         #[cfg(feature = "render3d")]
         let (render3d, shadow3d) = {
+            // Drawn into the scene's high-range target, not the swapchain.
             let (r, s) =
-                super::render3d::Render3D::new(&gpu.device, &camera_bgl, gpu.format);
+                super::render3d::Render3D::new(&gpu.device, &camera_bgl, super::scene3d::HDR_FORMAT);
             (Some(r), Some(s))
         };
+        #[cfg(feature = "render3d")]
+        let scene3d = super::scene3d::Scene3D::new(&gpu.device, gpu.format, gpu.surface_config.width, gpu.surface_config.height);
 
         let shadow = ShadowPass::new(
             &gpu.device,
@@ -377,6 +380,12 @@ impl Renderer {
             // surface is still legible.
             #[cfg(feature = "render3d")]
             ambient_3d: 0.25,
+            #[cfg(feature = "render3d")]
+            scene3d,
+            #[cfg(feature = "render3d")]
+            exposure_3d: 1.0,
+            #[cfg(feature = "render3d")]
+            tonemap_3d: false,
             #[cfg(feature = "render3d")]
             wind_3d: [1.0, 0.0, 0.0, 0.0],
             #[cfg(feature = "render3d")]
