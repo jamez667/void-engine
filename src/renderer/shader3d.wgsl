@@ -68,6 +68,13 @@ struct ShadowUniform {
     sky_ambient: vec4<f32>,
     ground_wrap: vec4<f32>,
     shadow_tint: vec4<f32>,
+    // The fog and its air (`Fog`, `sky_fn.wgsl`): zenith + density,
+    // horizon + start, sun direction + max, sun colour + falloff, floor.
+    air_zenith: vec4<f32>,
+    air_horizon: vec4<f32>,
+    air_sun_dir: vec4<f32>,
+    air_sun_colour: vec4<f32>,
+    fog_floor: vec4<f32>,
 };
 
 const MAX_PUSHERS: u32 = 8u;
@@ -400,6 +407,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let missed = 1.0 - lit_by * min(diffuse, 1.0);
     hemi = hemi * mix(vec3<f32>(1.0), shadow.shadow_tint.rgb, missed * shadow.shadow_tint.w);
     let shade = hemi + direct + point_light_contribution(in.world_pos, n);
+    var out = colour * shade;
 
-    return vec4<f32>(colour * shade, in.color.a);
+    // Fog: into the sky's air along this view, with distance, thickest low
+    // down; see-through things (holograms, beams: `detail.w`) opt out.
+    let max_fog = shadow.air_sun_dir.w;
+    if (max_fog > 0.0 && instance.detail.w < 0.5) {
+        let d = length(in.world_pos);
+        let height = in.world_pos.z + shadow.eye.z;
+        let thin = exp(-max(height - shadow.fog_floor.x, 0.0) / max(shadow.air_sun_colour.w, 0.001));
+        let amount = min(1.0 - exp(-shadow.air_zenith.w * thin * max(d - shadow.air_horizon.w, 0.0)), max_fog);
+        var air: Air;
+        air.zenith = shadow.air_zenith.rgb;
+        air.horizon = shadow.air_horizon.rgb;
+        air.sun_dir = shadow.air_sun_dir.xyz;
+        air.sun_colour = shadow.air_sun_colour.rgb;
+        let fog = sky_air(normalize(in.world_pos), air);
+        out = mix(out, fog, amount);
+    }
+    return vec4<f32>(out, in.color.a);
 }

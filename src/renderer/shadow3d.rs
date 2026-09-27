@@ -97,6 +97,16 @@ pub(super) struct ShadowUniform {
     /// What the ambient leans towards where the direct light doesn't reach
     /// (rgb), and how far (w).
     pub shadow_tint: [f32; 4],
+    /// The fog (`Fog`) and the air it fades to (the sky's, `sky_fn.wgsl`):
+    /// the zenith (rgb) and density (w); the horizon (rgb) and where fog
+    /// starts (w); towards the sun (xyz) and the most it hides (w); the
+    /// sun's colour (rgb) and how fast it thins with height (w); the height
+    /// it's thickest at (x).
+    pub air_zenith: [f32; 4],
+    pub air_horizon: [f32; 4],
+    pub air_sun_dir: [f32; 4],
+    pub air_sun_colour: [f32; 4],
+    pub fog_floor: [f32; 4],
 }
 
 /// How many things can push swaying meshes aside at once. Matches
@@ -444,7 +454,7 @@ mod tests {
     fn the_shadow_uniform_needs_no_trailing_padding() {
         let size = std::mem::size_of::<ShadowUniform>();
         assert_eq!(size % 16, 0, "ShadowUniform is {size} bytes, not a multiple of 16");
-        assert_eq!(size, 304, "4x4 matrix (64) + three vec4s (48) + 8 pushers (128) + four light vec4s (64)");
+        assert_eq!(size, 384, "4x4 matrix (64) + three vec4s (48) + 8 pushers (128) + four light vec4s (64) + five fog vec4s (80)");
     }
 }
 
@@ -481,4 +491,21 @@ impl Light3D {
         let [tr, tg, tb] = self.shadow_tint;
         [[r, g, b, self.sun_strength], [sr, sg, sb, self.ambient], [gr, gg, gb, self.wrap], [tr, tg, tb, self.tint_amount]]
     }
+}
+
+/// Fog (`Renderer::set_fog_3d`): the scene fades into the sky's air with
+/// distance, thickest low down and thinning with height, capped so far
+/// hills stay as pale silhouettes. It needs a sky (`set_sky`) for the air's
+/// colours; without one there's none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    /// How thick it is at `floor`, per metre.
+    pub density: f32,
+    /// How far out it starts, metres: nothing near is fogged.
+    pub start: f32,
+    /// The height it's thickest at, and how many metres up it halves.
+    pub floor: f32,
+    pub falloff: f32,
+    /// The most it hides, 0 to 1.
+    pub max: f32,
 }

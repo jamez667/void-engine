@@ -199,7 +199,8 @@ impl Render3D {
     ) -> (Self, super::shadow3d::Shadow3D) {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader3d.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader3d.wgsl").into()),
+            // With the sky's air in front, which the fog fades to.
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("sky_fn.wgsl"), include_str!("shader3d.wgsl")).into()),
         });
         // Slot size for the instance ring, rounded to the device's
         // alignment — nearly always 256 bytes against a 96-byte struct.

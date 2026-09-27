@@ -133,6 +133,9 @@ pub struct Renderer {
     /// The sky behind the 3D scene, if the game's set one, and its pass.
     #[cfg(feature = "render3d")]
     sky_3d: Option<sky3d::Sky>,
+    /// The fog, if the game's set one.
+    #[cfg(feature = "render3d")]
+    fog_3d: Option<shadow3d::Fog>,
     #[cfg(feature = "render3d")]
     sky_pass: sky3d::SkyPass,
     /// The resolve's exposure, and whether it tone maps (ACES).
@@ -470,6 +473,18 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn clear_sky(&mut self) {
         self.sky_3d = None;
+    }
+
+    /// Fog: the scene fading into the sky's air with distance (`Fog`). It
+    /// takes the air's colours from the sky, so there's none without one.
+    #[cfg(feature = "render3d")]
+    pub fn set_fog_3d(&mut self, fog: shadow3d::Fog) {
+        self.fog_3d = Some(fog);
+    }
+
+    #[cfg(feature = "render3d")]
+    pub fn clear_fog_3d(&mut self) {
+        self.fog_3d = None;
     }
 
     /// Back to the plain white light over the ambient level.

@@ -60,7 +60,7 @@ fn render_with_model(
     let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shader3d"),
         source: wgpu::ShaderSource::Wgsl(
-            include_str!("../src/renderer/shader3d.wgsl").into(),
+            concat!(include_str!("../src/renderer/sky_fn.wgsl"), include_str!("../src/renderer/shader3d.wgsl")).into(),
         ),
     });
 
@@ -284,6 +284,11 @@ fn neutral_shadow_binding(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup)
         sky_ambient: [f32; 4],
         ground_wrap: [f32; 4],
         shadow_tint: [f32; 4],
+        air_zenith: [f32; 4],
+        air_horizon: [f32; 4],
+        air_sun_dir: [f32; 4],
+        air_sun_colour: [f32; 4],
+        fog_floor: [f32; 4],
     }
     // The light direction the fragment shader shades against. Matches the
     // constant the pre-Phase-4 shader used, so the brightness figures the
@@ -299,6 +304,12 @@ fn neutral_shadow_binding(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup)
         sky_ambient: [1.0, 1.0, 1.0, 0.25],
         ground_wrap: [1.0, 1.0, 1.0, 0.0],
         shadow_tint: [1.0, 1.0, 1.0, 0.0],
+        // No fog.
+        air_zenith: [0.0; 4],
+        air_horizon: [0.0; 4],
+        air_sun_dir: [0.0; 4],
+        air_sun_colour: [0.0; 4],
+        fog_floor: [0.0; 4],
     };
     let buf = gpu
         .device

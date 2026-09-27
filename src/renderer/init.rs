@@ -389,6 +389,8 @@ impl Renderer {
             #[cfg(feature = "render3d")]
             sky_3d: None,
             #[cfg(feature = "render3d")]
+            fog_3d: None,
+            #[cfg(feature = "render3d")]
             sky_pass,
             #[cfg(feature = "render3d")]
             exposure_3d: 1.0,

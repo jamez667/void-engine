@@ -86,7 +86,7 @@ fn render(gpu: &Gpu, mesh: &Mesh3D, cam3d: &Camera3D, ui: Option<&Batch>) -> Vec
     let shader_3d = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shader3d"),
         source: wgpu::ShaderSource::Wgsl(
-            include_str!("../src/renderer/shader3d.wgsl").into(),
+            concat!(include_str!("../src/renderer/sky_fn.wgsl"), include_str!("../src/renderer/shader3d.wgsl")).into(),
         ),
     });
     let shader_2d = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -322,6 +322,11 @@ fn neutral_shadow(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
         sky_ambient: [f32; 4],
         ground_wrap: [f32; 4],
         shadow_tint: [f32; 4],
+        air_zenith: [f32; 4],
+        air_horizon: [f32; 4],
+        air_sun_dir: [f32; 4],
+        air_sun_colour: [f32; 4],
+        fog_floor: [f32; 4],
     }
     let u = ShadowUniform {
         light_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -334,6 +339,12 @@ fn neutral_shadow(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
         sky_ambient: [1.0, 1.0, 1.0, 0.25],
         ground_wrap: [1.0, 1.0, 1.0, 0.0],
         shadow_tint: [1.0, 1.0, 1.0, 0.0],
+        // No fog.
+        air_zenith: [0.0; 4],
+        air_horizon: [0.0; 4],
+        air_sun_dir: [0.0; 4],
+        air_sun_colour: [0.0; 4],
+        fog_floor: [0.0; 4],
     };
     let buf = gpu
         .device

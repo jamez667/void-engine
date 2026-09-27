@@ -246,10 +246,11 @@ impl Renderer {
                 draws.sort_by(|a, b| b.model.w_axis.truncate().length().total_cmp(&a.model.w_axis.truncate().length()));
                 for (i, d) in draws.into_iter().enumerate() {
                     let slot = first + i as u32;
+                    // w = 1: see-through things aren't fogged.
                     let u = super::render3d::InstanceUniform {
                         model: d.model.to_cols_array_2d(),
                         tint: d.color,
-                        detail: [self.meshes.detail(d.handle), self.meshes.sway(d.handle), 0.0, 0.0],
+                        detail: [self.meshes.detail(d.handle), self.meshes.sway(d.handle), 0.0, 1.0],
                     };
                     self.gpu.queue.write_buffer(&r3d.instance_buffer, slot as u64 * r3d.instance_stride, bytemuck::bytes_of(&u));
                     order.push((d.handle, slot));
@@ -281,6 +282,20 @@ impl Renderer {
                 let d = dir.normalize_or_zero();
                 let eye = self.camera_3d.as_ref().map_or(glam::Vec3::ZERO, |c| c.position.as_vec3());
                 let light = self.light_3d.unwrap_or_else(|| super::shadow3d::Light3D::plain(self.ambient_3d)).blocks();
+                // The fog and its air, from the sky; none without both.
+                let air = match (self.fog_3d, self.sky_3d.as_ref()) {
+                    (Some(f), Some(s)) => {
+                        let d = s.sun_dir.normalize_or_zero();
+                        [
+                            [s.zenith[0], s.zenith[1], s.zenith[2], f.density],
+                            [s.horizon[0], s.horizon[1], s.horizon[2], f.start],
+                            [d.x, d.y, d.z, f.max],
+                            [s.sun_colour[0], s.sun_colour[1], s.sun_colour[2], f.falloff],
+                            [f.floor, 0.0, 0.0, 0.0],
+                        ]
+                    }
+                    _ => [[0.0; 4]; 5],
+                };
                 let u = super::shadow3d::ShadowUniform {
                     light_view_proj: m.to_cols_array_2d(),
                     light_dir_ambient: [d.x, d.y, d.z, self.ambient_3d],
@@ -291,6 +306,11 @@ impl Renderer {
                     sky_ambient: light[1],
                     ground_wrap: light[2],
                     shadow_tint: light[3],
+                    air_zenith: air[0],
+                    air_horizon: air[1],
+                    air_sun_dir: air[2],
+                    air_sun_colour: air[3],
+                    fog_floor: air[4],
                 };
                 self.gpu
                     .queue
