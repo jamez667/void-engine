@@ -80,7 +80,17 @@ pub(super) struct ShadowUniform {
     /// camera-relative; surface detail adds this back so its patterns stay
     /// fixed to the world instead of sliding with the camera.
     pub eye: [f32; 4],
+    /// The wind, for swaying meshes: `xy` the way it blows, `z` how hard
+    /// (0 to 1), `w` seconds.
+    pub wind: [f32; 4],
+    /// What parts swaying meshes: absolute position and reach (`w`, 0 for
+    /// none).
+    pub pushers: [[f32; 4]; MAX_PUSHERS],
 }
+
+/// How many things can push swaying meshes aside at once. Matches
+/// `MAX_PUSHERS` in `shader3d.wgsl`.
+pub const MAX_PUSHERS: usize = 8;
 
 /// Build the light's view-projection for a directional light.
 ///

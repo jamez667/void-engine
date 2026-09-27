@@ -316,11 +316,15 @@ fn neutral_shadow(gpu: &Gpu) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
         light_view_proj: [[f32; 4]; 4],
         light_dir_ambient: [f32; 4],
         eye: [f32; 4],
+        wind: [f32; 4],
+        pushers: [[f32; 4]; 8],
     }
     let u = ShadowUniform {
         light_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
         light_dir_ambient: [0.32, 0.43, 0.84, 0.25],
         eye: [0.0; 4],
+        wind: [1.0, 0.0, 0.0, 0.0],
+        pushers: [[0.0; 4]; 8],
     };
     let buf = gpu
         .device

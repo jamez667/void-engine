@@ -59,6 +59,8 @@ struct ShadowUniform {
     light_view_proj: [[f32; 4]; 4],
     light_dir_ambient: [f32; 4],
     eye: [f32; 4],
+    wind: [f32; 4],
+    pushers: [[f32; 4]; 8],
 }
 
 #[repr(C)]
@@ -234,6 +236,8 @@ fn render(gpu: &Gpu, floor: &Mesh3D, caster: Option<&Mesh3D>, cam: &Camera3D) ->
             [d.x, d.y, d.z, 0.25]
         },
         eye: [0.0; 4],
+        wind: [1.0, 0.0, 0.0, 0.0],
+        pushers: [[0.0; 4]; 8],
     };
     let shadow_ubuf = gpu
         .device

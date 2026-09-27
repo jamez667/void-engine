@@ -118,6 +118,12 @@ pub struct Renderer {
     /// render-pass clear.
     #[cfg(feature = "render3d")]
     ambient_3d: f32,
+    /// The wind swaying meshes bend in: way, strength, and seconds.
+    #[cfg(feature = "render3d")]
+    wind_3d: [f32; 4],
+    /// What parts swaying meshes this frame.
+    #[cfg(feature = "render3d")]
+    pushers_3d: [[f32; 4]; shadow3d::MAX_PUSHERS],
     /// Meshes retained on the GPU, addressed by handle. Uploaded once and
     /// drawn every frame after — see `mesh_store.rs` on why this is not
     /// the immediate-mode shape `Batch` uses.
@@ -377,6 +383,33 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn clear_sun_3d(&mut self) {
         self.sun_3d = None;
+    }
+
+    /// The wind swaying meshes bend in: the way it blows (x east, y
+    /// north), how hard (0 calm to 1 a gale), and a running clock in
+    /// seconds that drives its gusts.
+    #[cfg(feature = "render3d")]
+    pub fn set_wind_3d(&mut self, direction: glam::Vec2, strength: f32, seconds: f32) {
+        let d = direction.normalize_or(glam::Vec2::X);
+        self.wind_3d = [d.x, d.y, strength.clamp(0.0, 1.0), seconds];
+    }
+
+    /// What parts swaying meshes (grass) round it: each an absolute world
+    /// position and a reach in metres. The first
+    /// [`shadow3d::MAX_PUSHERS`] count; kept until set again.
+    #[cfg(feature = "render3d")]
+    pub fn set_pushers_3d(&mut self, pushers: &[(glam::Vec3, f32)]) {
+        self.pushers_3d = [[0.0; 4]; shadow3d::MAX_PUSHERS];
+        for (slot, (p, r)) in self.pushers_3d.iter_mut().zip(pushers) {
+            *slot = [p.x, p.y, p.z, r.max(0.0)];
+        }
+    }
+
+    /// Let a retained mesh sway in the wind and part round pushers; see
+    /// [`mesh_store::MeshStore::set_sway`].
+    #[cfg(feature = "render3d")]
+    pub fn set_mesh_sway(&mut self, handle: mesh_store::MeshHandle, strength: f32) -> bool {
+        self.meshes.set_sway(handle, strength)
     }
 
     /// Ambient light level for the 3D path, 0..1.

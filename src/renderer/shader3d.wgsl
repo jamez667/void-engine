@@ -55,7 +55,15 @@ struct ShadowUniform {
     // xyz = the eye's absolute world position. Everything else here is
     // camera-relative; surface detail adds this back to stay put.
     eye: vec4<f32>,
+    // The wind: xy = the way it blows (normalised), z = how hard, 0 to 1,
+    // w = seconds, for its gusts.
+    wind: vec4<f32>,
+    // What pushes swaying meshes aside: xyz = absolute world position,
+    // w = reach in metres, 0 for an unused one.
+    pushers: array<vec4<f32>, MAX_PUSHERS>,
 };
+
+const MAX_PUSHERS: u32 = 8u;
 
 @group(2) @binding(0) var<uniform> shadow: ShadowUniform;
 // A *depth* texture with a *comparison* sampler: sampling returns the
@@ -104,10 +112,54 @@ struct VertexOutput {
     @location(3)       world_pos:     vec3<f32>,
 };
 
+// ---- sway -------------------------------------------------------------
+//
+// A swaying mesh (`MeshStore::set_sway`) carries in each vertex's `uv.x`
+// how far it may bend, in metres: 0 at a blade's root or a trunk's foot,
+// most at the tips. The wind bends everything its way in gusts that roll
+// across the ground, so a whole field leans together; anything pushing
+// (a walker) parts it round them. Only the main pass sways: the shadow
+// map keeps the still shape, which on thin blades and soft canopies can't
+// be told apart.
+
+/// How far the vertex at camera-relative `p`, free to bend `reach` metres,
+/// is moved.
+fn sway(p: vec3<f32>, reach: f32) -> vec3<f32> {
+    let world = p + shadow.eye.xyz;
+    let dir = shadow.wind.xy;
+    let t = shadow.wind.w;
+    // Gusts: long waves rolling downwind, and a quicker flutter.
+    let along = dot(world.xy, dir);
+    let across = dot(world.xy, vec2<f32>(-dir.y, dir.x));
+    let gust = 0.55 + 0.45 * sin(along * 0.09 - t * 1.7 + sin(across * 0.05) * 1.5);
+    let flutter = 0.12 * sin(along * 0.9 + across * 0.7 - t * 4.3);
+    var bend = vec3<f32>(dir * (shadow.wind.z * (gust + flutter)), 0.0);
+    // Parting round anything pushing through.
+    for (var i = 0u; i < MAX_PUSHERS; i = i + 1u) {
+        let q = shadow.pushers[i];
+        if (q.w <= 0.0) {
+            continue;
+        }
+        let d = world.xy - q.xy;
+        let dist = length(d);
+        let near = clamp(1.0 - dist / q.w, 0.0, 1.0) * step(abs(world.z - q.z), 3.0);
+        if (dist > 0.001) {
+            bend = bend + vec3<f32>(d / dist * near * 2.0, 0.0);
+        }
+    }
+    // Bending over, not stretching: the tip drops as it leans.
+    let lean = min(length(bend.xy), 1.2);
+    let side = select(vec2<f32>(0.0), normalize(bend.xy) * lean, lean > 0.0001);
+    return vec3<f32>(side * reach, -lean * lean * 0.5 * reach);
+}
+
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let world = instance.model * vec4<f32>(in.position, 1.0);
+    var world = instance.model * vec4<f32>(in.position, 1.0);
+    if (instance.detail.y > 0.0 && in.uv.x > 0.0) {
+        world = vec4<f32>(world.xyz + sway(world.xyz, in.uv.x * instance.detail.y), 1.0);
+    }
     // The 2D path writes `vec4(in.position, 0.0, 1.0)` here, pinning every
     // vertex to z = 0. This is that line with a real z and a model
     // transform in front of it.

@@ -378,6 +378,10 @@ impl Renderer {
             #[cfg(feature = "render3d")]
             ambient_3d: 0.25,
             #[cfg(feature = "render3d")]
+            wind_3d: [1.0, 0.0, 0.0, 0.0],
+            #[cfg(feature = "render3d")]
+            pushers_3d: [[0.0; 4]; super::shadow3d::MAX_PUSHERS],
+            #[cfg(feature = "render3d")]
             meshes: super::mesh_store::MeshStore::new(),
             #[cfg(feature = "render3d")]
             pending_draws: Vec::new(),

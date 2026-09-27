@@ -219,7 +219,7 @@ impl Renderer {
                         let u = super::render3d::InstanceUniform {
                             model: d.model.to_cols_array_2d(),
                             tint: d.color,
-                            detail: [self.meshes.detail(d.handle), 0.0, 0.0, 0.0],
+                            detail: [self.meshes.detail(d.handle), self.meshes.sway(d.handle), 0.0, 0.0],
                         };
                         self.gpu.queue.write_buffer(
                             &r3d.instance_buffer,
@@ -249,7 +249,7 @@ impl Renderer {
                     let u = super::render3d::InstanceUniform {
                         model: d.model.to_cols_array_2d(),
                         tint: d.color,
-                        detail: [self.meshes.detail(d.handle), 0.0, 0.0, 0.0],
+                        detail: [self.meshes.detail(d.handle), self.meshes.sway(d.handle), 0.0, 0.0],
                     };
                     self.gpu.queue.write_buffer(&r3d.instance_buffer, slot as u64 * r3d.instance_stride, bytemuck::bytes_of(&u));
                     order.push((d.handle, slot));
@@ -284,6 +284,8 @@ impl Renderer {
                     light_view_proj: m.to_cols_array_2d(),
                     light_dir_ambient: [d.x, d.y, d.z, self.ambient_3d],
                     eye: [eye.x, eye.y, eye.z, 0.0],
+                    wind: self.wind_3d,
+                    pushers: self.pushers_3d,
                 };
                 self.gpu
                     .queue
