@@ -296,6 +296,13 @@ impl Renderer {
                     .queue
                     .write_buffer(&sh.uniform_buffer, 0, bytemuck::bytes_of(&u));
 
+                // The sky, through the camera, with its inverse for the
+                // pass's view rays.
+                if let (Some(sky), Some(cam)) = (self.sky_3d.as_ref(), self.camera_3d.as_ref()) {
+                    let vp = glam::Mat4::from_cols_array_2d(&cam.build_uniform().view_proj);
+                    self.gpu.queue.write_buffer(&self.sky_pass.uniform, 0, bytemuck::bytes_of(&super::sky3d::SkyUniform::new(sky, vp)));
+                }
+
                 let mut lights = super::render3d::PointLightsUniform::default();
                 lights.count[0] = self.point_lights_3d.len() as u32;
                 for (i, l) in self.point_lights_3d.iter().enumerate() {
@@ -726,7 +733,7 @@ impl Renderer {
         // main pass clears the swapchain itself as it always has.
         #[cfg(feature = "render3d")]
         let scene_drawn = match (self.scene3d.as_ref(), self.render3d.as_ref()) {
-            (Some(scene), Some(r3d)) if !self.pending_draws.is_empty() || !transparent_order.is_empty() => {
+            (Some(scene), Some(r3d)) if !self.pending_draws.is_empty() || !transparent_order.is_empty() || self.sky_3d.is_some() => {
                 {
                     let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("scene3d_pass"),
@@ -742,6 +749,12 @@ impl Renderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    // The sky first, behind everything.
+                    if self.sky_3d.is_some() && self.camera_3d.is_some() {
+                        spass.set_pipeline(&self.sky_pass.pipeline);
+                        spass.set_bind_group(0, &self.sky_pass.bg, &[]);
+                        spass.draw(0..3, 0..1);
+                    }
                     self.draw_scene_3d(&mut spass, r3d, &mesh_order, &transparent_order);
                 }
                 scene.write_uniforms(&self.gpu.queue, &super::scene3d::ResolveUniform {

@@ -275,6 +275,8 @@ impl Renderer {
         };
         #[cfg(feature = "render3d")]
         let scene3d = super::scene3d::Scene3D::new(&gpu.device, gpu.format, gpu.surface_config.width, gpu.surface_config.height);
+        #[cfg(feature = "render3d")]
+        let sky_pass = super::sky3d::SkyPass::new(&gpu.device, super::scene3d::HDR_FORMAT);
 
         let shadow = ShadowPass::new(
             &gpu.device,
@@ -384,6 +386,10 @@ impl Renderer {
             scene3d,
             #[cfg(feature = "render3d")]
             light_3d: None,
+            #[cfg(feature = "render3d")]
+            sky_3d: None,
+            #[cfg(feature = "render3d")]
+            sky_pass,
             #[cfg(feature = "render3d")]
             exposure_3d: 1.0,
             #[cfg(feature = "render3d")]

@@ -29,6 +29,8 @@ pub mod mesh_store;
 pub mod shadow3d;
 #[cfg(feature = "render3d")]
 pub mod scene3d;
+#[cfg(feature = "render3d")]
+pub mod sky3d;
 mod postprocess;
 /// Public because the depth format and the main pipeline's depth state are
 /// what any future 3D pipeline must match to share the main pass. The
@@ -128,6 +130,11 @@ pub struct Renderer {
     /// `ambient_3d`.
     #[cfg(feature = "render3d")]
     light_3d: Option<shadow3d::Light3D>,
+    /// The sky behind the 3D scene, if the game's set one, and its pass.
+    #[cfg(feature = "render3d")]
+    sky_3d: Option<sky3d::Sky>,
+    #[cfg(feature = "render3d")]
+    sky_pass: sky3d::SkyPass,
     /// The resolve's exposure, and whether it tone maps (ACES).
     #[cfg(feature = "render3d")]
     exposure_3d: f32,
@@ -450,6 +457,19 @@ impl Renderer {
     #[cfg(feature = "render3d")]
     pub fn set_light_3d(&mut self, light: shadow3d::Light3D) {
         self.light_3d = Some(light);
+    }
+
+    /// The sky drawn behind the 3D scene this frame and after: the air,
+    /// sun, moon, ringed planet, galaxy and clouds (`sky3d`). Until it's
+    /// set, the scene's background is the plain dark clear.
+    #[cfg(feature = "render3d")]
+    pub fn set_sky(&mut self, sky: sky3d::Sky) {
+        self.sky_3d = Some(sky);
+    }
+
+    #[cfg(feature = "render3d")]
+    pub fn clear_sky(&mut self) {
+        self.sky_3d = None;
     }
 
     /// Back to the plain white light over the ambient level.
