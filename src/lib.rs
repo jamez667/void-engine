@@ -48,6 +48,9 @@ pub mod audio;
 /// The planning half of the same job is [`pathfind`]. Most agents want
 /// both; the module docs say why.
 pub mod avoid;
+/// One skinned VR character on a small VRAM budget — client-only.
+#[cfg(feature = "character")]
+pub mod character;
 pub mod collision;
 pub mod components;
 pub mod ecs;
@@ -100,6 +103,9 @@ pub mod ui;
 pub mod util;
 pub mod walk;
 pub mod world;
+/// OpenXR session rendering through wgpu (Vulkan) — client-only.
+#[cfg(feature = "xr")]
+pub mod xr;
 
 pub use app::{App, SimCtx};
 pub use app_headless::{Exit, HeadlessConfig, TickHealth, run_headless, run_headless_with};

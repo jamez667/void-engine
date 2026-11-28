@@ -1,0 +1,145 @@
+// One skinned character. Forward, no HDR target: lit, tonemapped and
+// written straight to an sRGB (swapchain) target, so VR needs no post pass.
+
+struct Camera {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+};
+
+struct Scene {
+    model: mat4x4<f32>,
+    key_dir: vec4<f32>,    // xyz towards the light
+    key_col: vec4<f32>,
+    fill_dir: vec4<f32>,
+    fill_col: vec4<f32>,
+    sky: vec4<f32>,
+    ground: vec4<f32>,
+    params: vec4<f32>,     // x exposure, y alpha-to-coverage on
+};
+
+struct Material {
+    color: vec4<f32>,
+    flags: vec4<u32>,      // x flags bits
+};
+
+@group(0) @binding(0) var<uniform> cam: Camera;
+@group(0) @binding(1) var<uniform> scene: Scene;
+@group(0) @binding(2) var<storage, read> bones: array<mat4x4<f32>>;
+
+@group(1) @binding(0) var t_base: texture_2d<f32>;
+@group(1) @binding(1) var t_nrm: texture_2d<f32>;
+@group(1) @binding(2) var samp: sampler;
+@group(1) @binding(3) var<uniform> mat: Material;
+
+const CUTOUT: u32 = 1u;
+const SKIN: u32 = 2u;
+const EYE: u32 = 8u;
+
+struct VIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec2<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
+@vertex
+fn vs_main(v: VIn) -> VOut {
+    let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
+             + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
+    let m = scene.model * skin;
+    let world = (m * vec4<f32>(v.pos, 1.0)).xyz;
+    var o: VOut;
+    o.clip = cam.view_proj * vec4<f32>(world, 1.0);
+    o.world = world;
+    o.normal = (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz;
+    o.uv = v.uv;
+    return o;
+}
+
+// Normal mapping without stored tangents (cotangent frame from derivatives).
+// UV v runs down the image, so the map's green (up) is -B.
+fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, ts: vec2<f32>) -> vec3<f32> {
+    let dp1 = dpdx(p); let dp2 = dpdy(p);
+    let duv1 = dpdx(uv); let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n); let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax = inverseSqrt(max(dot(t, t), dot(b, b)) + 1e-20);
+    let z = sqrt(max(1.0 - dot(ts, ts), 0.0));
+    return normalize(t * invmax * ts.x - b * invmax * ts.y + n * z);
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, col: vec3<f32>, skin: bool, gloss: f32, spec_k: f32) -> vec3<f32> {
+    let ndl = dot(n, l);
+    var diff: vec3<f32>;
+    if (skin) {
+        // Wrapped diffuse with a warm terminator: cheap scattering.
+        let w = 0.4;
+        let d = max((ndl + w) / (1.0 + w), 0.0);
+        let band = max(d - max(ndl, 0.0), 0.0);
+        diff = vec3<f32>(d) + vec3<f32>(0.25, 0.04, 0.02) * band;
+    } else {
+        diff = vec3<f32>(max(ndl, 0.0));
+    }
+    let h = normalize(l + v);
+    let spec = pow(max(dot(n, h), 0.0), gloss) * spec_k * step(0.0, ndl);
+    return col * diff + col * spec;
+}
+
+struct FOut {
+    @location(0) color: vec4<f32>,
+};
+
+@fragment
+fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    let flags = mat.flags.x;
+    let base = textureSample(t_base, samp, i.uv) * mat.color;
+    var alpha = base.a;
+    if ((flags & CUTOUT) != 0u) {
+        if (scene.params.y > 0.5) {
+            // Alpha to coverage: sharpen so edges stay crisp at 4x MSAA.
+            alpha = clamp((alpha - 0.4) / max(fwidth(alpha), 1e-4) + 0.5, 0.0, 1.0);
+        } else if (alpha < 0.5) {
+            discard;
+        }
+    } else {
+        alpha = 1.0;
+    }
+    var n = normalize(i.normal);
+    if (!front) { n = -n; }
+    let ts = textureSample(t_nrm, samp, i.uv).xy * 2.0 - 1.0;
+    n = perturb(n, i.world, i.uv, ts);
+    let v = normalize(cam.eye.xyz - i.world);
+    let skin = (flags & SKIN) != 0u;
+    var gloss = 24.0; var spec_k = 0.06;
+    if (skin) { gloss = 18.0; spec_k = 0.12; }
+    if ((flags & EYE) != 0u) { gloss = 120.0; spec_k = 0.8; }
+    var c = light(n, v, normalize(scene.key_dir.xyz), scene.key_col.rgb, skin, gloss, spec_k);
+    c += light(n, v, normalize(scene.fill_dir.xyz), scene.fill_col.rgb, skin, gloss, spec_k * 0.5);
+    let hemi = mix(scene.ground.rgb, scene.sky.rgb, n.y * 0.5 + 0.5);
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.25;
+    let lit = base.rgb * (c + hemi) + scene.sky.rgb * rim * base.rgb;
+    var o: FOut;
+    o.color = vec4<f32>(aces(lit * scene.params.x), alpha);
+    return o;
+}
