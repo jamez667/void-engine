@@ -6,6 +6,7 @@
 # Claude tooling state
 .claude/settings.local.json
 .claude/worktrees/
+/.codebase-index/
 
 # Misc
 *.original.md

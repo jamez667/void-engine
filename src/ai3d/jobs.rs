@@ -53,17 +53,77 @@ pub struct Job {
 pub struct JobBoard {
     spots: Vec<Spot>,
     placed: Vec<Vec<CrateId>>,
+    /// Spots taken out of use for now: nothing is stacked on them until
+    /// they are opened again. See [`JobBoard::close_spot`].
+    closed: HashSet<SpotId>,
+    /// Loads other machines are already taking to each spot. See
+    /// [`JobBoard::set_claims`].
+    claims: std::collections::HashMap<SpotId, u32>,
 }
 
 impl JobBoard {
     /// A board over these spots, none of them occupied yet.
     pub fn new(spots: Vec<Spot>) -> Self {
         let placed = vec![Vec::new(); spots.len()];
-        Self { spots, placed }
+        Self { spots, placed, closed: HashSet::new(), claims: Default::default() }
     }
 
     pub fn spots(&self) -> &[Spot] {
         &self.spots
+    }
+
+    /// Add a spot, empty, and return its id. For a game whose player marks
+    /// storage as it goes rather than a fixed yard.
+    pub fn add_spot(&mut self, spot: Spot) -> SpotId {
+        self.spots.push(spot);
+        self.placed.push(Vec::new());
+        SpotId(self.spots.len() as u32 - 1)
+    }
+
+    /// Take a placed crate off the board's books: it is a loose crate
+    /// again, to be fetched and stacked like any other. For taking a stack
+    /// down to get at something behind it. The spot it was on, if any.
+    pub fn unplace(&mut self, id: CrateId) -> Option<SpotId> {
+        let i = self.placed.iter().position(|p| p.contains(&id))?;
+        self.placed[i].retain(|c| *c != id);
+        Some(SpotId(i as u32))
+    }
+
+    /// Close a spot, or open it again. A closed spot is never handed out,
+    /// so a stack taken down to dig something out isn't built straight back
+    /// up in the way.
+    pub fn close_spot(&mut self, id: SpotId, closed: bool) {
+        if closed {
+            self.closed.insert(id);
+        } else {
+            self.closed.remove(&id);
+        }
+    }
+
+    pub fn is_closed(&self, id: SpotId) -> bool {
+        self.closed.contains(&id)
+    }
+
+    /// Every crate placed on any spot.
+    pub fn all_placed(&self) -> impl Iterator<Item = CrateId> + '_ {
+        self.placed.iter().flatten().copied()
+    }
+
+    /// Take back the most recently added spot, if nothing has been placed
+    /// on it. Only the last, so every other spot keeps its id.
+    ///
+    /// The caller must also make sure no job is heading for it: a task
+    /// carrying a crate to a spot that has vanished has nowhere to put it.
+    pub fn pop_spot_if_empty(&mut self) -> bool {
+        match self.placed.last() {
+            Some(p) if p.is_empty() => {
+                self.spots.pop();
+                self.placed.pop();
+                self.closed.remove(&SpotId(self.spots.len() as u32));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn spot(&self, id: SpotId) -> Option<Spot> {
@@ -269,7 +329,16 @@ impl JobBoard {
         tuning: StackTuning,
     ) -> bool {
         let Some(spot) = self.spot(id) else { return false };
-        self.standing(id, plane, ground, crates, tuning) < spot.capacity
+        let claimed = self.claims.get(&id).copied().unwrap_or(0);
+        self.standing(id, plane, ground, crates, tuning) + claimed < spot.capacity
+    }
+
+    /// Loads other machines are already on their way to set down, by spot.
+    /// A spot's room counts them as if they were stacked, so two machines
+    /// sharing a board never take more to a spot than it holds. Set before
+    /// each machine is driven, from every *other* machine's job.
+    pub fn set_claims(&mut self, claims: std::collections::HashMap<SpotId, u32>) {
+        self.claims = claims;
     }
 
     /// Total crates standing across every spot.
@@ -301,14 +370,6 @@ impl JobBoard {
         })
     }
 
-    /// Whether `pos` is over any spot's tile, planar.
-    pub fn in_any_column(&self, plane: NavPlane, pos: DVec3, tuning: StackTuning) -> bool {
-        (0..self.spots.len() as u32).any(|i| {
-            let column = self.column_xy(SpotId(i), plane);
-            DVec2::new(pos.x, pos.y).distance(column) <= tuning.settle_xy_tolerance
-        })
-    }
-
     /// The next job to run, or `None` if no spot has room or no crate
     /// qualifies.
     ///
@@ -317,11 +378,17 @@ impl JobBoard {
     /// planar-nearest crate to `from` that is not carried by something
     /// else, not already placed on any spot, not `excluded` (the task's
     /// own blacklist, taken as a closure since the field stays private to
-    /// it), and not already sitting in any spot's column.
+    /// it).
     ///
-    /// Known, pre-existing wart: a foreign crate that lands *in* a
-    /// column but off the stack is neither counted by [`JobBoard::chain`]
-    /// nor fetched by this — it is invisible to the board either way.
+    /// A crate in a spot's column that isn't on the spot's books is a
+    /// stray, and is fetched like any other, on the ground or up on the
+    /// stack: left there, it blocks its spot for good (see
+    /// [`JobBoard::occupied_by_stranger`]) and nothing else ever moves it.
+    /// Measured: a stack knocked aside just as a load was set on it left
+    /// the load askew on top, off the books, and the hauler idle for good.
+    /// Pulling a stray out from under another is prevented where crates are
+    /// picked up (a crate with another resting on it has no side to grip),
+    /// so strays come off the top down.
     #[allow(clippy::too_many_arguments)]
     pub fn next_job(
         &self,
@@ -341,7 +408,6 @@ impl JobBoard {
             .filter(|c| !c.carried_by_other)
             .filter(|c| !already_placed.contains(&c.id))
             .filter(|c| !excluded(c.id))
-            .filter(|c| !self.in_any_column(plane, c.pos, tuning))
             .min_by(|a, b| {
                 let da = plane.flatten(a.pos - from).length();
                 let db = plane.flatten(b.pos - from).length();
@@ -370,6 +436,7 @@ impl JobBoard {
         let reach = tuning.settle_xy_tolerance * 2.0;
         (0..self.spots.len() as u32).map(SpotId).find(|&id| {
             !skip(id)
+                && !self.closed.contains(&id)
                 && self.has_room(id, plane, ground, crates, tuning)
                 && !self.occupied_by_stranger(id, plane, crates, reach)
         })
@@ -537,6 +604,76 @@ mod tests {
         let loose = [crate_at(1, DVec3::new(0.0, -3.0, 0.5))];
         let job = board.next_job(p, &g, DVec3::ZERO, &loose, t, |_| false, |s| s == SpotId(0));
         assert_eq!(job.map(|j| j.spot), Some(SpotId(1)));
+    }
+
+    /// Spots can be added as the player marks them, and the last taken
+    /// back while it is empty.
+    #[test]
+    fn spots_can_be_added_and_the_last_taken_back_while_empty() {
+        let mut board = JobBoard::new(Vec::new());
+        assert!(!board.pop_spot_if_empty());
+        let a = board.add_spot(Spot { tile: (3, 2), capacity: 2 });
+        let b = board.add_spot(Spot { tile: (6, 2), capacity: 2 });
+        assert_eq!((a, b), (SpotId(0), SpotId(1)));
+        assert_eq!(board.placed(b), &[] as &[CrateId]);
+        assert!(board.pop_spot_if_empty());
+        assert_eq!(board.spots().len(), 1);
+        board.record_placed(a, CrateId(4));
+        assert!(!board.pop_spot_if_empty(), "a spot with a crate on it stays");
+        assert_eq!(board.spots().len(), 1);
+    }
+
+    /// A crate taken off the books is loose again, and a closed spot is
+    /// passed over until it is opened.
+    #[test]
+    fn a_crate_can_be_unplaced_and_a_spot_closed() {
+        let p = plane();
+        let g = rough();
+        let t = tuning();
+        let mut board = JobBoard::new(vec![Spot { tile: (3, 2), capacity: 2 }, Spot { tile: (6, 2), capacity: 2 }]);
+        board.record_placed(SpotId(0), CrateId(4));
+        assert_eq!(board.unplace(CrateId(4)), Some(SpotId(0)));
+        assert!(board.placed(SpotId(0)).is_empty());
+        assert_eq!(board.unplace(CrateId(4)), None);
+        board.close_spot(SpotId(0), true);
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(1)));
+        board.close_spot(SpotId(0), false);
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(0)));
+    }
+
+    /// A stray on a spot, on the ground or up on the stack, is fetched, or
+    /// the spot it blocks is lost for good.
+    #[test]
+    fn a_stray_on_the_ground_in_a_column_is_fetched() {
+        let p = plane();
+        let g = rough();
+        let t = tuning();
+        let board = JobBoard::new(vec![Spot { tile: (3, 2), capacity: 2 }, Spot { tile: (6, 2), capacity: 2 }]);
+        let c0 = board.column(SpotId(0), p, &g);
+        let half = 0.5;
+        let on_ground = [crate_at(9, c0 + DVec3::new(0.1, 0.0, half))];
+        let job = board.next_job(p, &g, DVec3::ZERO, &on_ground, t, |_| false, |_| false);
+        assert_eq!(job.map(|j| j.cargo), Some(CrateId(9)));
+        let up_high = [crate_at(9, c0 + DVec3::new(0.1, 0.0, half * 3.0))];
+        let job = board.next_job(p, &g, DVec3::ZERO, &up_high, t, |_| false, |_| false);
+        assert_eq!(job.map(|j| j.cargo), Some(CrateId(9)));
+    }
+
+    /// A spot with one slot left, and another machine's load already
+    /// heading to it, has no room for a second.
+    #[test]
+    fn a_claimed_slot_is_not_handed_out_twice() {
+        let p = plane();
+        let g = rough();
+        let t = tuning();
+        let mut board = JobBoard::new(vec![Spot { tile: (3, 2), capacity: 1 }, Spot { tile: (6, 2), capacity: 1 }]);
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(0)));
+        board.set_claims([(SpotId(0), 1)].into());
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(1)));
+        board.set_claims([(SpotId(0), 1), (SpotId(1), 1)].into());
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), None);
+        board.set_claims(Default::default());
+        assert_eq!(board.open_spot(p, &g, &[], t, |_| false), Some(SpotId(0)));
     }
 
     /// A spot with a stray crate on it is not open: stacking there would

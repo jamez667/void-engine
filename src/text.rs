@@ -259,6 +259,12 @@ const FONT: [[u8; 8]; 96] = [
 
 /// Total advance width of `text` rendered at `scale`. Each glyph is 8 px wide
 /// with 1 px of inter-glyph spacing (the trailing space is not counted).
+/// The eight rows of `c`'s glyph (MSB = leftmost pixel), for drawing text
+/// some other way than the batch; None outside ASCII 32..=127.
+pub fn glyph(c: char) -> Option<&'static [u8; 8]> {
+    (c as usize).checked_sub(32).and_then(|i| FONT.get(i))
+}
+
 pub fn text_width(text: &str, scale: f32) -> f32 {
     let chars = text.chars().count();
     if chars == 0 { 0.0 } else { (chars as f32 * 9.0 - 1.0) * scale }

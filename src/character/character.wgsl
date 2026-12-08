@@ -15,16 +15,38 @@ struct Scene {
     sky: vec4<f32>,
     ground: vec4<f32>,
     params: vec4<f32>,     // x exposure, y alpha-to-coverage on
+    // Presses on her (fingertips, his thighs), three each: xyz centre (world),
+    // w radius; xyz her outward normal, w width (0: a fingertip's); x how far
+    // it sinks into her skin (what bulges out around it).
+    dents: array<vec4<f32>, 48>,
+    // Soft flesh swinging on its springs, two each: xyz centre (world), w
+    // radius; xyz how far it's swung.
+    jiggles: array<vec4<f32>, 8>,
+};
+
+struct Light {
+    pos_r: vec4<f32>,      // xyz world, w radius
+    col: vec4<f32>,
+};
+
+struct Lights {
+    info: vec4<f32>,       // x count, y shadow map on
+    shadow: mat4x4<f32>,   // world to the shadow map's clip space
+    l: array<Light, 16>,
 };
 
 struct Material {
     color: vec4<f32>,
     flags: vec4<u32>,      // x flags bits
+    iris: vec4<f32>,       // eyes: rgb hue for the iris (base alpha), w how much
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera;
 @group(0) @binding(1) var<uniform> scene: Scene;
 @group(0) @binding(2) var<storage, read> bones: array<mat4x4<f32>>;
+@group(0) @binding(3) var<uniform> lights: Lights;
+@group(0) @binding(4) var shadow_map: texture_depth_2d;
+@group(0) @binding(5) var shadow_smp: sampler_comparison;
 
 @group(1) @binding(0) var t_base: texture_2d<f32>;
 @group(1) @binding(1) var t_nrm: texture_2d<f32>;
@@ -34,6 +56,20 @@ struct Material {
 const CUTOUT: u32 = 1u;
 const SKIN: u32 = 2u;
 const EYE: u32 = 8u;
+const DENT_R: f32 = 0.03;
+// Layers further than this from a finger's centre (along her normal) are
+// out of reach: the far side of a limb, not a sleeve over the near side.
+const DENT_REACH: f32 = 0.05;
+const DENTS: i32 = 16;
+const JIGGLES: i32 = 4;
+// Pressed-in flesh goes somewhere: it rises in a ring around the press (at
+// SQUISH_AT widths out, peak SQUISH of the sink) and is pushed aside under it
+// (SPREAD of the sink), about the volume pressed in.
+const SQUISH: f32 = 0.3;
+const SQUISH_AT: f32 = 1.7;
+const SPREAD: f32 = 0.5;
+// Point lights are scaled up to her HDR (key 1-2) before the tonemap.
+const POINT_GAIN: f32 = 1.4;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -59,17 +95,89 @@ fn oct_decode(e: vec2<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_main(v: VIn) -> VOut {
+fn vs_main(v: VIn, @builtin(instance_index) rigid: u32) -> VOut {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     let m = scene.model * skin;
-    let world = (m * vec4<f32>(v.pos, 1.0)).xyz;
+    var world = (m * vec4<f32>(v.pos, 1.0)).xyz;
+    let n = (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz;
+    // Pressed in by fingertips: wherever a finger reaches below this layer,
+    // the layer moves in (along her body's normal there, the same for every
+    // vertex so hard edges stay joined) to meet it: skin a little, a loose
+    // top all the way down. Eases off around it; the deepest press wins.
+    // What sinks into her skin squishes out around it (SQUISH).
+    var dent = vec3<f32>(0.0);
+    var bulge = vec3<f32>(0.0);
+    for (var k = 0; k < DENTS * i32(rigid == 0u); k++) {
+        let d = scene.dents[k * 3];
+        if (d.w > 0.0) {
+            let out = scene.dents[k * 3 + 1].xyz;
+            let wide = scene.dents[k * 3 + 1].w;
+            let sink = scene.dents[k * 3 + 2].x;
+            let to = d.xyz - world;
+            let h = dot(to, out);
+            let side = to - out * h;
+            let near = smoothstep(-DENT_REACH, -DENT_REACH + 0.01, h);
+            let pen = d.w - h;
+            if (pen > 0.0) {
+                let lat = length(side) / max(wide, DENT_R + pen * 0.5);
+                let push = pen * exp(-lat * lat) * near;
+                if (push > length(dent)) { dent = out * push; }
+            }
+            if (sink > 0.0) {
+                // Around where it meets her skin (d.w - sink out from the
+                // centre), not her far side.
+                let w = max(wide, DENT_R + sink * 0.5);
+                let below = h - (d.w - sink);
+                let l = length(side) / w;
+                let ring = exp(-pow((l - SQUISH_AT) / 0.7, 2.0)) * SQUISH;
+                let aside = l * exp(-l * l) * SPREAD;
+                let on = near * (1.0 - smoothstep(0.5 * w, w, below));
+                bulge += (out * ring - normalize(side + vec3<f32>(1e-6, 0.0, 0.0)) * aside) * sink * on;
+            }
+        }
+    }
+    // Soft flesh swinging (her bottom as she bounces): moved with its spring,
+    // easing off from the middle.
+    for (var j = 0; j < JIGGLES * i32(rigid == 0u); j++) {
+        let c = scene.jiggles[j * 2];
+        if (c.w > 0.0) {
+            let r = length(world - c.xyz) / c.w;
+            bulge += scene.jiggles[j * 2 + 1].xyz * exp(-r * r);
+        }
+    }
+    world += bulge - dent;
     var o: VOut;
     o.clip = cam.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
-    o.normal = (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz;
+    o.normal = n;
     o.uv = v.uv;
     return o;
+}
+
+// Into the shadow map: skinned, no dents.
+@vertex
+fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
+    let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
+             + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
+    return lights.shadow * (scene.model * skin * vec4<f32>(v.pos, 1.0));
+}
+
+// How much of the overhead light reaches `p` (1 lit .. 0 shadowed): eight
+// hardware-PCF taps in a ring, nudged out along `n` against acne. Outside
+// the map (or none this frame): lit.
+fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (lights.info.y < 0.5) { return 1.0; }
+    let c = lights.shadow * vec4<f32>(p + n * 0.006, 1.0);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, c.y * -0.5 + 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || c.z < 0.0 || c.z > 1.0) { return 1.0; }
+    let r = 2.5 / 2048.0;
+    var s = textureSampleCompareLevel(shadow_map, shadow_smp, uv, c.z) * 2.0;
+    for (var k = 0; k < 6; k++) {
+        let a = f32(k) * 1.0472 + 0.4;
+        s += textureSampleCompareLevel(shadow_map, shadow_smp, uv + vec2<f32>(cos(a), sin(a)) * r, c.z);
+    }
+    return s / 8.0;
 }
 
 // Normal mapping without stored tangents (cotangent frame from derivatives).
@@ -114,6 +222,13 @@ struct FOut {
 fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     let flags = mat.flags.x;
     let base = textureSample(t_base, samp, i.uv) * mat.color;
+    var albedo = base.rgb;
+    if ((flags & EYE) != 0u && mat.iris.w > 0.0) {
+        // The iris (alpha) in the new hue at its own lightness.
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let hue = mat.iris.rgb / max(dot(mat.iris.rgb, luma), 1e-4);
+        albedo = mix(albedo, hue * dot(albedo, luma), base.a * mat.iris.w);
+    }
     var alpha = base.a;
     if ((flags & CUTOUT) != 0u) {
         if (scene.params.y > 0.5) {
@@ -136,9 +251,21 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     if ((flags & EYE) != 0u) { gloss = 120.0; spec_k = 0.8; }
     var c = light(n, v, normalize(scene.key_dir.xyz), scene.key_col.rgb, skin, gloss, spec_k);
     c += light(n, v, normalize(scene.fill_dir.xyz), scene.fill_col.rgb, skin, gloss, spec_k * 0.5);
+    // The room's lights near her, shadowed by the one overhead map.
+    var pts = vec3<f32>(0.0);
+    for (var k = 0u; k < min(u32(lights.info.x), 16u); k++) {
+        let l = lights.l[k];
+        let to = l.pos_r.xyz - i.world;
+        let d = length(to);
+        if (d < l.pos_r.w) {
+            let t = 1.0 - d / l.pos_r.w;
+            pts += light(n, v, to / max(d, 1e-4), l.col.rgb * t * t, skin, gloss, spec_k);
+        }
+    }
+    if (lights.info.x > 0.0) { c += pts * POINT_GAIN * shadow_at(i.world, normalize(i.normal) * select(-1.0, 1.0, front)); }
     let hemi = mix(scene.ground.rgb, scene.sky.rgb, n.y * 0.5 + 0.5);
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.25;
-    let lit = base.rgb * (c + hemi) + scene.sky.rgb * rim * base.rgb;
+    let lit = albedo * (c + hemi) + scene.sky.rgb * rim * albedo;
     var o: FOut;
     o.color = vec4<f32>(aces(lit * scene.params.x), alpha);
     return o;

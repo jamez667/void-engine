@@ -50,6 +50,18 @@ impl Skeleton {
     pub fn find(&self, name: &str) -> Option<usize> { self.names.iter().position(|n| n == name) }
     pub fn len(&self) -> usize { self.names.len() }
     pub fn is_empty(&self) -> bool { self.names.is_empty() }
+    /// `root` and every bone descended from it (any depth), root first —
+    /// for a whole-subtree body slider (hand, foot, head…).
+    pub fn subtree(&self, root: usize) -> Vec<usize> {
+        let mut out = vec![root];
+        let mut i = 0;
+        while i < out.len() {
+            let b = out[i] as i32;
+            out.extend((0..self.parents.len()).filter(|&j| self.parents[j] == b));
+            i += 1;
+        }
+        out
+    }
 }
 
 /// A baked clip: every bone's local transform at every frame.
@@ -90,14 +102,44 @@ pub struct Pose {
     pub local: Vec<Xf>,
     /// Character-space bone matrices after [`Pose::solve`].
     pub world: Vec<Mat4>,
+    /// Extra per-bone scale on top of `local[i].s` (body sliders: height,
+    /// hand size…), indexed by bone; empty (the default) turns this off
+    /// entirely, giving byte-for-byte the same `world` as before. A bone
+    /// past the end of this list is `Vec3::ONE`.
+    ///
+    /// Applied in `solve` with segment-scale-compensation, so a bone's own
+    /// scale never shears its children: each bone grows by its own factor,
+    /// and its children move with it (their translation scales with the
+    /// parent) but keep their own shape — a parent's rotation stays a pure
+    /// rotation at every level, so IK's `to_scale_rotation_translation().1`
+    /// keeps working. Scaling a whole subtree uniformly (hand, foot, head)
+    /// means giving every bone in it the same factor; scaling along one
+    /// bone's own +Y (leg length) means giving only that axis a factor.
+    pub scale: Vec<Vec3>,
 }
 
 impl Pose {
-    pub fn rest(s: &Skeleton) -> Self { Pose { local: s.rest_local.clone(), world: s.rest.clone() } }
+    pub fn rest(s: &Skeleton) -> Self { Pose { local: s.rest_local.clone(), world: s.rest.clone(), scale: Vec::new() } }
     pub fn solve(&mut self, s: &Skeleton) {
+        if self.scale.is_empty() {
+            for i in 0..self.local.len() {
+                let l = self.local[i].mat();
+                self.world[i] = match s.parents[i] { p if p >= 0 => self.world[p as usize] * l, _ => l };
+            }
+            return;
+        }
+        let sc = |i: usize| self.scale.get(i).copied().unwrap_or(Vec3::ONE);
         for i in 0..self.local.len() {
-            let l = self.local[i].mat();
-            self.world[i] = match s.parents[i] { p if p >= 0 => self.world[p as usize] * l, _ => l };
+            let xf = self.local[i];
+            let si = sc(i);
+            self.world[i] = match s.parents[i] {
+                p if p >= 0 => {
+                    let sp = sc(p as usize);
+                    let local = Mat4::from_scale_rotation_translation(xf.s * si, xf.r, xf.t * sp);
+                    self.world[p as usize] * Mat4::from_scale(Vec3::ONE / sp) * local
+                }
+                _ => Mat4::from_scale_rotation_translation(xf.s * si, xf.r, xf.t),
+            };
         }
     }
     pub fn skin(&self, s: &Skeleton, out: &mut Vec<Mat4>) {
@@ -192,6 +234,122 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    /// root -> mid -> tip, each 0.5 further along +Y, mid turned 90° about X
+    /// (so a child's rest frame isn't aligned with its parent's — the case
+    /// that would reveal shear).
+    fn chain3() -> VChar {
+        let t = |t: Vec3| Mat4::from_translation(t);
+        let r = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        VChar {
+            bones: vec![
+                Bone { name: "root".into(), parent: -1, rest: t(Vec3::new(0.0, 1.0, 0.0)).to_cols_array() },
+                Bone { name: "mid".into(), parent: 0, rest: (t(Vec3::new(0.0, 1.5, 0.0)) * Mat4::from_quat(r)).to_cols_array() },
+                Bone { name: "tip".into(), parent: 1, rest: (t(Vec3::new(0.0, 1.5, 0.0)) * Mat4::from_quat(r) * t(Vec3::new(0.0, 0.5, 0.0))).to_cols_array() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// No `scale` set (the default): `solve` is exactly today's code path.
+    #[test]
+    fn empty_scale_matches_unscaled_solve() {
+        let c = chain3();
+        let s = Skeleton::from_vchar(&c);
+        let mut p = Pose::rest(&s);
+        assert!(p.scale.is_empty());
+        p.solve(&s);
+        for (w, r) in p.world.iter().zip(&s.rest) { assert!(w.abs_diff_eq(*r, 1e-5)); }
+    }
+
+    /// Scaling one bone (not its child) grows that bone in place and pushes
+    /// the child further out, without growing or shearing the child.
+    #[test]
+    fn scaling_a_bone_pushes_its_child_out_without_shear() {
+        let c = chain3();
+        let s = Skeleton::from_vchar(&c);
+        let mut p = Pose::rest(&s);
+        p.solve(&s); // baseline, unscaled
+        let base_mid = p.world[1];
+        let base_dist = (p.world[2].w_axis - p.world[1].w_axis).truncate().length();
+
+        p.scale = vec![Vec3::ONE, Vec3::splat(2.0), Vec3::ONE];
+        p.solve(&s);
+        // mid itself didn't move or turn (only its own displayed size changed).
+        assert!(p.world[1].w_axis.abs_diff_eq(base_mid.w_axis, 1e-5));
+        // tip moved twice as far from mid...
+        let dist = (p.world[2].w_axis - p.world[1].w_axis).truncate().length();
+        assert!((dist - base_dist * 2.0).abs() < 1e-4, "dist {dist} vs {}", base_dist * 2.0);
+        // ...but isn't itself scaled or sheared: its matrix decomposes back
+        // to a clean (uniform) scale * rotation * translation.
+        let (sc, r, t) = p.world[2].to_scale_rotation_translation();
+        assert!(Mat4::from_scale_rotation_translation(sc, r, t).abs_diff_eq(p.world[2], 1e-4));
+        assert!((sc.x - 1.0).abs() < 1e-4 && (sc.y - 1.0).abs() < 1e-4 && (sc.z - 1.0).abs() < 1e-4);
+    }
+
+    /// A non-uniform (along-bone) scale on one segment still leaves the next
+    /// bone's frame shear-free.
+    #[test]
+    fn along_bone_scale_does_not_shear_the_next_bone() {
+        let c = chain3();
+        let s = Skeleton::from_vchar(&c);
+        let mut p = Pose::rest(&s);
+        p.scale = vec![Vec3::ONE, Vec3::new(1.0, 2.0, 1.0), Vec3::ONE];
+        p.solve(&s);
+        let (sc, r, t) = p.world[2].to_scale_rotation_translation();
+        assert!(Mat4::from_scale_rotation_translation(sc, r, t).abs_diff_eq(p.world[2], 1e-4));
+    }
+
+    /// Giving a bone's descendant the *same* factor (a whole subtree scaled
+    /// uniformly — hand, foot, head) doesn't compound: `tip` sits exactly as
+    /// far from `mid` as when only `mid` was scaled, and `tip`'s own
+    /// displayed size is now also the subtree's factor (rather than 1, as
+    /// in `scaling_a_bone_pushes_its_child_out_without_shear`).
+    #[test]
+    fn whole_subtree_scaled_uniformly_does_not_compound() {
+        let c = chain3();
+        let s = Skeleton::from_vchar(&c);
+        let mut p = Pose::rest(&s);
+
+        p.scale = vec![Vec3::ONE, Vec3::splat(1.5), Vec3::ONE]; // only mid grown
+        p.solve(&s);
+        let dist_mid_only = (p.world[2].w_axis - p.world[1].w_axis).truncate().length();
+
+        p.scale = vec![Vec3::ONE, Vec3::splat(1.5), Vec3::splat(1.5)]; // mid and tip, same factor
+        p.solve(&s);
+        let dist_both = (p.world[2].w_axis - p.world[1].w_axis).truncate().length();
+        assert!((dist_both - dist_mid_only).abs() < 1e-4, "{dist_both} vs {dist_mid_only}");
+
+        let (sc, _, _) = p.world[2].to_scale_rotation_translation();
+        assert!((sc.x - 1.5).abs() < 1e-4 && (sc.y - 1.5).abs() < 1e-4 && (sc.z - 1.5).abs() < 1e-4);
+    }
+
+    /// root -> {a, b -> c}: a branch, so `subtree` has to walk down both
+    /// sides and stop at leaves, not just follow one chain.
+    fn branch() -> VChar {
+        let m = |t: Vec3| Mat4::from_translation(t).to_cols_array();
+        VChar {
+            bones: vec![
+                Bone { name: "root".into(), parent: -1, rest: m(Vec3::new(0.0, 0.0, 0.0)) },
+                Bone { name: "a".into(), parent: 0, rest: m(Vec3::new(1.0, 0.0, 0.0)) },
+                Bone { name: "b".into(), parent: 0, rest: m(Vec3::new(-1.0, 0.0, 0.0)) },
+                Bone { name: "c".into(), parent: 2, rest: m(Vec3::new(-2.0, 0.0, 0.0)) },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn subtree_is_root_and_its_descendants_only() {
+        let s = Skeleton::from_vchar(&branch());
+        let mut whole = s.subtree(0);
+        whole.sort_unstable();
+        assert_eq!(whole, vec![0, 1, 2, 3]);
+        let mut from_b = s.subtree(2);
+        from_b.sort_unstable();
+        assert_eq!(from_b, vec![2, 3]); // not `a` (a sibling, not a descendant)
+        assert_eq!(s.subtree(3), vec![3]); // a leaf is just itself
     }
 
     #[test]

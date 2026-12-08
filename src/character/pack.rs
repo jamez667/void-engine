@@ -28,21 +28,46 @@ fn fit(w: u32, h: u32, budget: u32) -> (u32, u32) {
     (r(w), r(h))
 }
 
-fn mip_chain(img: image::RgbaImage) -> Vec<image::RgbaImage> {
+/// The cutout shader's alpha test (character.wgsl: discard below 0.5).
+const CUTOFF: u8 = 128;
+
+/// Share of texels that pass the alpha test at `scale` x their alpha.
+fn coverage(img: &image::RgbaImage, scale: f32) -> f32 {
+    let n = img.pixels().filter(|p| p[3] as f32 * scale >= CUTOFF as f32).count();
+    n as f32 / (img.width() * img.height()) as f32
+}
+
+/// Scale `img`'s alpha so as many texels pass the alpha test as `target`.
+/// Averaging thin strands (hair, lashes) with the gaps between them drops
+/// them under the cutoff, so plain mips thin out and go see-through.
+fn keep_coverage(img: &mut image::RgbaImage, target: f32) {
+    let (mut lo, mut hi) = (0.5f32, 8.0f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if coverage(img, mid) < target { lo = mid } else { hi = mid }
+    }
+    for p in img.pixels_mut() { p[3] = (p[3] as f32 * hi).min(255.0) as u8; }
+}
+
+/// `cutout`: alpha is alpha-tested, so each mip keeps the top level's coverage.
+fn mip_chain(img: image::RgbaImage, cutout: bool) -> Vec<image::RgbaImage> {
+    let target = coverage(&img, 1.0);
     let mut out = vec![img];
     loop {
         let l = out.last().unwrap();
         let (w, h) = (l.width() / 2, l.height() / 2);
         if w < 4 || h < 4 { break; }
-        out.push(image::imageops::resize(l, w, h, image::imageops::FilterType::Triangle));
+        let mut m = image::imageops::resize(l, w, h, image::imageops::FilterType::Triangle);
+        if cutout { keep_coverage(&mut m, target); }
+        out.push(m);
     }
     out
 }
 
-fn encode(img: image::RgbaImage, format: TexFormat, alpha: bool) -> Texture {
+fn encode(img: image::RgbaImage, format: TexFormat, alpha: bool, cutout: bool) -> Texture {
     let (width, height) = img.dimensions();
     let settings = if alpha { intel_tex_2::bc7::alpha_basic_settings() } else { intel_tex_2::bc7::opaque_basic_settings() };
-    let mips = mip_chain(img)
+    let mips = mip_chain(img, cutout)
         .into_iter()
         .map(|m| match format {
             TexFormat::Bc7Srgb => intel_tex_2::bc7::compress_blocks(
@@ -144,14 +169,15 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
                     let am = image::imageops::resize(&am, img.width(), img.height(), image::imageops::FilterType::Triangle);
                     for (p, q) in img.pixels_mut().zip(am.pixels()) { p[3] = q[0]; }
                 }
-                Ok(encode(img, TexFormat::Bc7Srgb, a.is_some() || cutout))
+                // An eye's own alpha is its iris mask (CharacterGpu::set_iris).
+                Ok(encode(img, TexFormat::Bc7Srgb, a.is_some() || cutout || flags & MAT_EYE != 0, cutout))
             })?
         } else { -1 };
         let normal_tex = match &normal {
             Some(p) => {
                 let p = p.clone();
                 let nb = (budget / 2).max(256);
-                get_tex(&mut c, format!("n|{p}|{nb}"), &|| Ok(encode(load_rgba(&p, nb)?, TexFormat::Bc5, false)))?
+                get_tex(&mut c, format!("n|{p}|{nb}"), &|| Ok(encode(load_rgba(&p, nb)?, TexFormat::Bc5, false, false)))?
             }
             None => -1,
         };
@@ -179,4 +205,22 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
         });
     }
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One-texel strands every 4 texels: plain mips average them under the cutoff and lose them.
+    #[test]
+    fn cutout_mips_keep_coverage() {
+        let img = image::RgbaImage::from_fn(64, 64, |x, _| image::Rgba([0, 0, 0, if x % 4 == 0 { 255 } else { 0 }]));
+        let target = coverage(&img, 1.0);
+        let plain = mip_chain(img.clone(), false);
+        let kept = mip_chain(img, true);
+        assert!(coverage(&plain[2], 1.0) < target / 2.0);
+        for m in &kept[1..] {
+            assert!(coverage(m, 1.0) >= target - 0.02, "{} vs {target}", coverage(m, 1.0));
+        }
+    }
 }

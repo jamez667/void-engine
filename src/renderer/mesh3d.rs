@@ -27,9 +27,10 @@
 //! `GpuMesh3D` (in `render3d.rs`) is what it becomes once uploaded.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Vec2, Vec3};
+use glam::{DVec3, IVec3, Vec2, Vec3};
 
 use crate::terrain::{Heightfield, SampleRect};
+use crate::voxel::{Voxel, VoxelVolume};
 
 /// A single 3D vertex: position, normal, uv, colour.
 ///
@@ -234,6 +235,26 @@ impl Mesh3D {
         origin: DVec3,
         colour: impl Fn(DVec3, DVec3) -> [f32; 4],
     ) {
+        self.push_heightfield_masked(field, samples, origin, colour, |_, _| true);
+    }
+
+    /// [`Self::push_heightfield`], leaving out every cell for which `keep`
+    /// is false. A cell is named by its minimum sample, `(i, j)`.
+    ///
+    /// A heightfield is one surface with no holes in it, and sometimes the
+    /// ground has to have one: where a tunnel mouth leaves the surface for
+    /// a voxel volume behind it, the cell drawn across the mouth would wall
+    /// it off. The game leaves those cells out and covers the edge with a
+    /// structure. This changes only what is drawn; the field underneath,
+    /// and so what a body rests on, is untouched.
+    pub fn push_heightfield_masked(
+        &mut self,
+        field: &Heightfield,
+        samples: SampleRect,
+        origin: DVec3,
+        colour: impl Fn(DVec3, DVec3) -> [f32; 4],
+        keep: impl Fn(u32, u32) -> bool,
+    ) {
         let (nx, ny) = field.dims();
         let (i0, j0) = (samples.min.0.min(nx - 1), samples.min.1.min(ny - 1));
         let (i1, j1) = (samples.max.0.min(nx - 1), samples.max.1.min(ny - 1));
@@ -258,9 +279,77 @@ impl Mesh3D {
         let at = |i: u32, j: u32| base + (i - i0) + (j - j0) * w;
         for j in j0..j1 {
             for i in i0..i1 {
+                if !keep(i, j) {
+                    continue;
+                }
                 // Split along (0,0)-(1,1), matching `Heightfield`.
                 let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
                 self.indices.extend([a, b, c, a, c, d]);
+            }
+        }
+    }
+
+    /// Append the rock faces of one chunk of a voxel volume: every face of a
+    /// solid voxel that borders air.
+    ///
+    /// Each face is wound to face **into the air**, which is where anyone
+    /// looking at it stands. A face against another solid voxel, or against
+    /// the outside of the volume, is never drawn, so rock nobody has dug
+    /// into costs nothing. That also means that from outside a tunnel, back-
+    /// face culling hides the near walls, and the tunnel shows as a
+    /// cutaway.
+    ///
+    /// Positions are relative to `origin`, computed in `f64` before the
+    /// cast, the same camera-relative contract as [`Self::push_heightfield`].
+    /// `colour` picks each face's colour from its voxel's coordinate and
+    /// contents, or returns `None` to leave that voxel undrawn: rock a game
+    /// knows is hidden, such as what lies under a heightfield it draws
+    /// instead.
+    ///
+    /// Faces only, one quad each. Greedy merging of neighbouring faces is
+    /// the obvious next step if a chunk's triangle count starts to matter.
+    pub fn push_voxel_chunk(
+        &mut self,
+        volume: &VoxelVolume,
+        chunk: IVec3,
+        origin: DVec3,
+        colour: impl Fn(IVec3, Voxel) -> Option<[f32; 4]>,
+    ) {
+        let Some((min, max)) = volume.chunk_bounds(chunk) else { return };
+        let s = volume.voxel_size();
+        // The corners of a unit cube, and each face as four of them, in
+        // the order `push_box` uses: counter-clockwise seen from outside.
+        const FACES: [(IVec3, [usize; 4]); 6] = [
+            (IVec3::Z, [4, 5, 6, 7]),
+            (IVec3::NEG_Z, [1, 0, 3, 2]),
+            (IVec3::NEG_Y, [0, 1, 5, 4]),
+            (IVec3::Y, [2, 3, 7, 6]),
+            (IVec3::NEG_X, [3, 0, 4, 7]),
+            (IVec3::X, [1, 2, 6, 5]),
+        ];
+        for z in min.z..max.z {
+            for y in min.y..max.y {
+                for x in min.x..max.x {
+                    let p = IVec3::new(x, y, z);
+                    let Some(v) = volume.get(p).filter(|v| !v.is_air()) else { continue };
+                    let Some(c) = colour(p, v) else { continue };
+                    let lo = volume.voxel_min(p) - origin;
+                    let corner = |k: usize| {
+                        // `push_box`'s numbering: 1 and 2 are +x, 2 and 3
+                        // are +y, 4 to 7 are the top.
+                        let (bx, by) = ((k & 1) ^ ((k >> 1) & 1), (k >> 1) & 1);
+                        let o = DVec3::new(bx as f64, by as f64, (k >> 2) as f64);
+                        (lo + o * s).as_vec3()
+                    };
+                    for (dir, q) in FACES {
+                        if volume.get(p + dir) != Some(Voxel::AIR) {
+                            continue;
+                        }
+                        // Wound outward from the voxel, which is into the
+                        // air beside it.
+                        self.push_quad(corner(q[0]), corner(q[1]), corner(q[2]), corner(q[3]), c);
+                    }
+                }
             }
         }
     }
@@ -423,5 +512,79 @@ mod tests {
         };
         assert_eq!(edge(&a), edge(&b));
         assert_eq!(edge(&a).len(), 5);
+    }
+
+    /// A masked cell loses its two triangles and nothing else.
+    #[test]
+    fn a_masked_heightfield_cell_is_left_out() {
+        let f = Heightfield::from_fn(glam::DVec2::ZERO, 1.0, (4, 4), |_| 0.0);
+        let mut m = Mesh3D::new();
+        m.push_heightfield_masked(&f, SampleRect { min: (0, 0), max: (3, 3) }, DVec3::ZERO, |_, _| [1.0; 4], |i, j| (i, j) != (1, 2));
+        assert_eq!(m.triangle_count(), 3 * 3 * 2 - 2);
+        // No triangle covers the missing cell's centre.
+        for tri in m.indices.chunks(3) {
+            let c: Vec3 = tri.iter().map(|&k| Vec3::from(m.vertices[k as usize].pos)).sum::<Vec3>() / 3.0;
+            assert!(!(c.x > 1.0 && c.x < 2.0 && c.y > 2.0 && c.y < 3.0), "a triangle is still drawn in the masked cell");
+        }
+    }
+
+    fn rock_with_holes(holes: &[IVec3]) -> VoxelVolume {
+        let mut v = VoxelVolume::new(DVec3::ZERO, 0.5, IVec3::splat(8), Box::new(|_| Voxel::new(1, 0)));
+        for &p in holes {
+            v.set(p, Voxel::AIR);
+        }
+        v
+    }
+
+    /// Rock nobody has dug into draws nothing, the volume's own boundary
+    /// included.
+    #[test]
+    fn solid_rock_draws_nothing() {
+        let v = rock_with_holes(&[]);
+        let mut m = Mesh3D::new();
+        m.push_voxel_chunk(&v, IVec3::ZERO, DVec3::ZERO, |_, _| Some([1.0; 4]));
+        assert!(m.is_empty());
+    }
+
+    /// One hollow voxel shows the six faces around it, each facing into
+    /// the hole, on the hole's own faces.
+    #[test]
+    fn a_hole_is_lined_by_six_inward_faces() {
+        let hole = IVec3::new(3, 4, 5);
+        let v = rock_with_holes(&[hole]);
+        let mut m = Mesh3D::new();
+        m.push_voxel_chunk(&v, IVec3::ZERO, DVec3::ZERO, |_, _| Some([1.0; 4]));
+        assert_eq!(m.triangle_count(), 12);
+        let centre = v.voxel_centre(hole).as_vec3();
+        for tri in m.indices.chunks(3) {
+            let p: Vec<Vec3> = tri.iter().map(|&k| m.vertices[k as usize].pos.into()).collect();
+            let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+            let c = (p[0] + p[1] + p[2]) / 3.0;
+            // On the hole's surface, a quarter metre from its centre...
+            assert!(((c - centre).abs().max_element() - 0.25).abs() < 1e-5, "face at {c:?} is not on the hole");
+            // ...and facing toward the centre, so culling keeps it for an
+            // eye inside the hole.
+            assert!(n.dot(centre - c) > 0.0, "face at {c:?} faces away from the hole");
+        }
+    }
+
+    /// Two holes side by side share no face between them.
+    #[test]
+    fn neighbouring_holes_open_into_each_other() {
+        let v = rock_with_holes(&[IVec3::new(2, 2, 2), IVec3::new(3, 2, 2)]);
+        let mut m = Mesh3D::new();
+        m.push_voxel_chunk(&v, IVec3::ZERO, DVec3::ZERO, |_, _| Some([1.0; 4]));
+        assert_eq!(m.triangle_count(), 10 * 2);
+    }
+
+    /// A voxel the game declines to colour draws nothing, though it is rock
+    /// beside air.
+    #[test]
+    fn an_uncoloured_voxel_is_not_drawn() {
+        let hole = IVec3::new(3, 4, 5);
+        let v = rock_with_holes(&[hole]);
+        let mut m = Mesh3D::new();
+        m.push_voxel_chunk(&v, IVec3::ZERO, DVec3::ZERO, |p, _| (p != hole + IVec3::Z).then_some([1.0; 4]));
+        assert_eq!(m.triangle_count(), 10);
     }
 }

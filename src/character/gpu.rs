@@ -8,13 +8,34 @@
 use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
-use super::format::{Submesh, TexFormat, VChar, MAT_CUTOUT, MAT_DOUBLE_SIDED};
+use super::format::{Submesh, TexFormat, VChar, MAT_CUTOUT, MAT_DOUBLE_SIDED, MAT_EYE};
 
 /// Views per frame (2 eyes; 4 leaves room for a desktop mirror/shots).
 pub const MAX_VIEWS: u32 = 4;
 const CAM_STRIDE: u64 = 256;
 const MORPH_STRIDE: u64 = 256;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Point lights per frame (the caller picks which; the rest are left out).
+pub const MAX_LIGHTS: usize = 16;
+/// The one shadow map's size, texels a side.
+pub const SHADOW_SIZE: u32 = 2048;
+
+/// A point light, world metres: lights what's within `radius`, fading to
+/// nothing there (`(1 - d/r)^2`, as the engine's 3D renderer).
+#[derive(Clone, Copy, Debug)]
+pub struct PointLight { pub pos: Vec3, pub radius: f32, pub color: Vec3 }
+
+/// The lights block, shared with any other pipeline drawn alongside her
+/// (see [`CharacterGpu::lit`]). Must match `Lights` in character.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightsU {
+    /// x count, y shadow map on.
+    info: [f32; 4],
+    shadow: [f32; 16],
+    /// xyz position, w radius; rgb colour.
+    lights: [[f32; 8]; MAX_LIGHTS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -33,9 +54,31 @@ struct SceneU {
     params: [f32; 4],
 }
 
+/// Presses after the scene block (see [`CharacterGpu::set_dents`]): six per
+/// hand (five fingertips and the palm) and four more (a lap under her).
+pub const DENTS: usize = 16;
+/// Soft spots swinging on springs, after the dents (see [`CharacterGpu::set_jiggles`]).
+pub const JIGGLES: usize = 4;
+const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32;
+
+/// Something pressing on her, for [`CharacterGpu::set_dents`]. A zero `r` is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dent {
+    /// Centre, world metres.
+    pub at: Vec3,
+    /// Her body's outward normal there.
+    pub out: Vec3,
+    /// Its radius: layers within it of the centre are pushed out to it.
+    pub r: f32,
+    /// How wide the dent spreads over her (metres); 0 for a fingertip's.
+    pub wide: f32,
+    /// How far it sinks into her skin: that much flesh squishes out around it.
+    pub sink: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { color: [f32; 4], flags: [u32; 4] }
+struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4] }
 
 /// Lights for the one figure. Defaults: warm key from front-left-above,
 /// cool fill from the right, soft sky.
@@ -78,18 +121,29 @@ pub struct CharacterGpu {
     scene: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mats: Vec<(wgpu::BindGroup, u32)>,
+    /// Each material's uniform (`MatU`), for [`CharacterGpu::set_iris`].
+    mat_bufs: Vec<wgpu::Buffer>,
     /// Untextured stand-ins for the opaque materials (clay view).
     plain: Vec<wgpu::BindGroup>,
     /// Material names, file order (for [`CharacterGpu::hidden`]).
     pub mat_names: Vec<String>,
     /// Per material: skip it when drawing (layer tests, outfit toggles).
     pub hidden: Vec<bool>,
+    /// Per material: hard (a watch, shoes), so fingertips don't dent it.
+    pub rigid: Vec<bool>,
     /// Draw opaque materials untextured in a neutral clay; cutouts keep
     /// their textures, since their alpha is the shape.
     pub untextured: bool,
     submeshes: Vec<Submesh>,
     opaque: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
+    /// Point lights + the shadow map's matrix (`LightsU`).
+    lights: wgpu::Buffer,
+    shadow_view: wgpu::TextureView,
+    shadow_smp: wgpu::Sampler,
+    /// Her depth-only pass into the shadow map (no shadow map bound).
+    shadow_bg: wgpu::BindGroup,
+    shadow_pipe: wgpu::RenderPipeline,
     pos_bytes: u64,
     pub samples: u32,
     /// Bytes this character holds on the GPU (buffers + textures).
@@ -136,7 +190,21 @@ impl CharacterGpu {
         gpu_bytes += bones_size + CAM_STRIDE * MAX_VIEWS as u64 + MORPH_STRIDE * c.morphs.len().max(1) as u64;
         let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char bones"), size: bones_size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char cam"), size: CAM_STRIDE * MAX_VIEWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let scene = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char scene"), size: std::mem::size_of::<SceneU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let scene = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char scene"), size: (std::mem::size_of::<SceneU>() + DENTS_SIZE) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let lights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char lights"), size: std::mem::size_of::<LightsU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let shadow_view = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("char shadow map"),
+            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        }).create_view(&Default::default());
+        gpu_bytes += SHADOW_SIZE as u64 * SHADOW_SIZE as u64 * 4;
+        // Comparison sampler: hardware PCF, four taps blended per sample.
+        let shadow_smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("char shadow"),
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
+        });
         let morph_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char morph params"), size: MORPH_STRIDE * c.morphs.len().max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         // Textures.
@@ -177,6 +245,26 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<CamU>() as u64) }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            ],
+        });
+        // The shadow pass can't bind the map it's drawing into.
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("char shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("char shadow"), layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
             ],
         });
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -194,13 +282,16 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cam, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CamU>() as u64) }) },
                 wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
             ],
         });
-        let mats = c.materials.iter().map(|m| {
+        let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
-                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0] }),
-                usage: wgpu::BufferUsages::UNIFORM,
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4] }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
             let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -212,12 +303,12 @@ impl CharacterGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
                 ],
             });
-            (bg, m.flags)
-        }).collect();
+            ((bg, m.flags), u)
+        }).unzip();
         let plain = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat plain"),
-                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0] }),
+                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4] }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -254,6 +345,17 @@ impl CharacterGpu {
         });
         let opaque = make(false);
         let cutout = make(true);
+        let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char shadow"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(shadow_depth()),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let morph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("char morph"), source: wgpu::ShaderSource::Wgsl(include_str!("morph.wgsl").into()) });
         let morph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -279,9 +381,9 @@ impl CharacterGpu {
         }));
 
         CharacterGpu {
-            pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, plain,
-            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], untextured: false,
-            submeshes: c.submeshes.clone(), opaque, cutout, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
+            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false,
+            submeshes: c.submeshes.clone(), opaque, cutout, lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 
@@ -301,6 +403,93 @@ impl CharacterGpu {
         for (i, (vp, eye)) in views.iter().take(MAX_VIEWS as usize).enumerate() {
             let c = CamU { view_proj: vp.to_cols_array(), eye: v4(*eye, 1.0) };
             queue.write_buffer(&self.cam, i as u64 * CAM_STRIDE, bytemuck::bytes_of(&c));
+        }
+    }
+
+    /// Recolour the irises of every eye material: the iris (where the base
+    /// texture's alpha is set) takes `hue`'s colour at its own lightness,
+    /// `amount` of the way (0 = the texture as is). Kept until set again.
+    pub fn set_iris(&self, queue: &wgpu::Queue, hue: Vec3, amount: f32) {
+        let iris = hue.extend(amount.clamp(0.0, 1.0)).to_array();
+        let at = std::mem::offset_of!(MatU, iris) as u64;
+        for (u, (_, flags)) in self.mat_bufs.iter().zip(&self.mats) {
+            if flags & MAT_EYE != 0 { queue.write_buffer(u, at, bytemuck::bytes_of(&iris)); }
+        }
+    }
+
+    /// Fingertips (or anything) pressing on her, the first [`DENTS`]; left
+    /// out for none. Every layer under one (skin, a baggy top) moves in along
+    /// `-out` to its far side, so keep the centre from sinking too far into
+    /// her body; what sinks into her skin bulges out around it. Kept until
+    /// set again.
+    pub fn set_dents(&self, queue: &wgpu::Queue, dents: &[Dent]) {
+        let mut d = [[0.0f32; 4]; DENTS * 3];
+        for (o, t) in d.chunks_mut(3).zip(dents) {
+            o[0] = t.at.extend(t.r.max(0.0)).to_array();
+            o[1] = t.out.extend(t.wide.max(0.0)).to_array();
+            o[2] = [t.sink.max(0.0), 0.0, 0.0, 0.0];
+        }
+        queue.write_buffer(&self.scene, std::mem::size_of::<SceneU>() as u64, bytemuck::cast_slice(&d));
+    }
+
+    /// Soft spots swung off their rest (her bottom bouncing), the first
+    /// [`JIGGLES`]: `(centre, radius, swing)` each, world metres; the flesh
+    /// around each centre moves by `swing`, easing off over `radius`. Kept
+    /// until set again.
+    pub fn set_jiggles(&self, queue: &wgpu::Queue, jiggles: &[(Vec3, f32, Vec3)]) {
+        let mut d = [[0.0f32; 4]; JIGGLES * 2];
+        for (o, (c, r, v)) in d.chunks_mut(2).zip(jiggles) {
+            o[0] = c.extend(r.max(0.0)).to_array();
+            o[1] = v.extend(0.0).to_array();
+        }
+        queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48) as u64, bytemuck::cast_slice(&d));
+    }
+
+    /// This frame's point lights (the first [`MAX_LIGHTS`]) and the shadow
+    /// map's world-to-clip matrix (depth 0..1, nearest the light first), or
+    /// `None` for no shadows. Shared with whatever binds [`CharacterGpu::lit`].
+    pub fn set_lights(&self, queue: &wgpu::Queue, lights: &[PointLight], shadow: Option<Mat4>) {
+        let mut u = LightsU { info: [0.0; 4], shadow: shadow.unwrap_or(Mat4::IDENTITY).to_cols_array(), lights: [[0.0; 8]; MAX_LIGHTS] };
+        let n = lights.len().min(MAX_LIGHTS);
+        for (o, l) in u.lights.iter_mut().zip(lights) {
+            *o = [l.pos.x, l.pos.y, l.pos.z, l.radius, l.color.x, l.color.y, l.color.z, 0.0];
+        }
+        u.info = [n as f32, shadow.is_some() as u32 as f32, 0.0, 0.0];
+        queue.write_buffer(&self.lights, 0, bytemuck::bytes_of(&u));
+    }
+
+    /// The lights block, shadow map and its comparison sampler, for other
+    /// pipelines to light and shadow themselves the same way (bind them as
+    /// a uniform, `texture_depth_2d` and `sampler_comparison`).
+    pub fn lit(&self) -> (&wgpu::Buffer, &wgpu::TextureView, &wgpu::Sampler) { (&self.lights, &self.shadow_view, &self.shadow_smp) }
+
+    /// Begin this frame's shadow pass (cleared): draw her into it with
+    /// [`CharacterGpu::draw_shadow`], then any other casters. Encode it
+    /// after the morphs and `set_lights`, before the passes that sample it.
+    pub fn shadow_pass<'e>(&'e self, enc: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("char shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None, occlusion_query_set: None,
+        })
+    }
+
+    /// Her opaque materials into the shadow pass (cutouts like hair don't cast).
+    pub fn draw_shadow<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.shadow_pipe);
+        pass.set_bind_group(0, &self.shadow_bg, &[]);
+        pass.set_vertex_buffer(0, self.pos_work.slice(..));
+        pass.set_vertex_buffer(1, self.attrs.slice(..));
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        for s in &self.submeshes {
+            let m = s.material as usize;
+            if self.mats[m].1 & MAT_CUTOUT != 0 || self.hidden.get(m) == Some(&true) { continue; }
+            pass.draw_indexed(s.first..s.first + s.count, 0, 0..1);
         }
     }
 
@@ -338,9 +527,20 @@ impl CharacterGpu {
                 if ((flags & (MAT_CUTOUT | MAT_DOUBLE_SIDED)) != 0) != cut || self.hidden.get(m) == Some(&true) { continue; }
                 let plain = self.untextured && flags & MAT_CUTOUT == 0;
                 pass.set_bind_group(1, if plain { &self.plain[m] } else { bg }, &[]);
-                pass.draw_indexed(s.first..s.first + s.count, 0, 0..1);
+                // Instance 1 tells the vertex shader it's rigid.
+                let r = (self.rigid.get(m) == Some(&true)) as u32;
+                pass.draw_indexed(s.first..s.first + s.count, 0, r..r + 1);
             }
         }
+    }
+}
+
+/// Depth state for anything drawn into the shadow map: slope-scaled bias
+/// against acne (receivers also offset along their normal).
+pub fn shadow_depth() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(),
+        bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
     }
 }
 

@@ -46,7 +46,7 @@ Blender (.blend, Daz/MHX rig)
 - **Cameras:** up to `MAX_VIEWS` (4) camera slots, using dynamic offsets at a 256-byte stride. Slots 0/1 are the
   eyes; spare slots are free for spectator or snapshot cameras.
 - **Needs** `Features::TEXTURE_COMPRESSION_BC`.
-- **Budget:** the reference character (Tasha, 308 bones, 25 morphs) uses 48.7 MB of VRAM in total. Render
+- **Budget:** the reference character (Memosy, 308 bones, 25 morphs) uses 48.7 MB of VRAM in total. Render
   targets are separate: per eye at 4× MSAA they cost about 2 × 16 B per pixel.
 
 ## XR (`xr`)

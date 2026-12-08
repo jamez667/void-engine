@@ -193,6 +193,27 @@ pub enum StackState {
     /// Returns to [`StackState::Idle`] once it has, or on timeout — never
     /// terminal, so the task is ready to poll the board for the next job.
     Settling,
+    /// Supervised, and something went wrong: holding still, and holding
+    /// the load if it has one, until the supervisor has dealt with it and
+    /// calls [`resume_stacker`]. See [`StackTask::supervised`].
+    Stalled,
+}
+
+/// What went wrong, reported for a supervisor to act on. See
+/// [`StackTask::trouble`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// A turn would swing the arms or the load into this crate, so the
+    /// facing is being held where it is.
+    TurnBlocked(CrateId),
+    /// The walker has stopped getting anywhere, or a close manoeuvre ran
+    /// out of time.
+    Stuck,
+    /// It would have let its load go where it stands.
+    WouldDrop,
+    /// Crates are waiting to be stacked, but none can be picked up: every
+    /// side of each is crowded by something else. The nearest.
+    NoPickable(CrateId),
 }
 
 /// What the task wants the caller to do to the world this tick.
@@ -409,6 +430,8 @@ pub struct StackTuning {
     /// The machine's own radius for avoidance: the half-diagonal of its
     /// footprint, so a corner never clips what the centre steers past.
     pub body_radius: f64,
+    /// The chassis' half-extents, for [`super::footprint`].
+    pub body_half: [f64; 3],
 }
 
 /// How thick each clamp pad is, in metres — the part that presses on the
@@ -669,13 +692,22 @@ impl StackTuning {
             // the agent walked to its goal and sat there reporting the
             // crate out of reach forever.
             pickup_reach: tile_size_m * 1.5 + walk.goal_radius + crate_half[0].abs(),
-            // Placing stands further off than fetching does, because the
-            // ring of tiles around the stack is blocked — see
-            // `blocked_tiles`. The nearest tile the agent can legally
-            // stand on is two out, and the goal snaps to a tile centre,
-            // so the standoff is two tiles plus half a tile of snap plus
-            // the walker's own acceptance radius.
-            place_reach: tile_size_m * 1.5 + walk.goal_radius + crate_half[0].abs(),
+            // Placing has to reach wherever a loaded walker can be stopped
+            // near the stack, or it arrives, sits outside this, and hauls
+            // forever. Two things stop it: the tile-snapped goal beside the
+            // spot (the fetch reach's reasoning), and avoidance, which holds
+            // the load clear of a stack already standing there — a
+            // standoff's worth out, plus the walker's acceptance radius,
+            // plus the stack's own half-width that the load is kept off.
+            //
+            // The second is independent of tile size, and on small tiles it
+            // is the larger. Measured with 1 m tiles, a 0.8 m machine and
+            // 1 m crates: the loaded walker stopped 2.70 m from a one-high
+            // stack against a tile-derived 2.29 m, and never placed the
+            // second crate.
+            place_reach: (tile_size_m * 1.5 + walk.goal_radius + crate_half[0].abs()).max(
+                carry_forward + crate_half[0].abs() * 3.0 + APPROACH_CLEARANCE + walk.goal_radius * 2.0,
+            ),
             carry_forward,
             carry_up,
             set_down_gap: crate::physics3d::solver::PENETRATION_SLOP * 0.5,
@@ -752,6 +784,7 @@ impl StackTuning {
                 + APPROACH_CLEARANCE
                 + walk.goal_radius,
             body_radius: agent_half[0].abs().hypot(agent_half[1].abs()),
+            body_half: agent_half.map(f64::abs),
             // One crate height per second. See the field docs.
             lift_rate: crate_height,
             // Mid-crate: already the height a crate on the ground is
@@ -844,6 +877,27 @@ pub struct StackTask {
     /// The spot is fixed for the job's life; recomputing it per layer is
     /// how a stack wanders.
     pub job: Option<Job>,
+    /// A supervisor is watching this task. Instead of dropping its load or
+    /// giving up quietly when a step fails, it stops in
+    /// [`StackState::Stalled`], says why in [`StackTask::trouble`], and
+    /// waits to be resumed.
+    pub supervised: bool,
+    /// Crates it may nudge aside on its way in to pick another up: they
+    /// don't count as being in the way (see [`side_blockers`]). Empty
+    /// unless a supervisor says otherwise, since nudging a stack topples
+    /// it. For a supervisor clearing out loose cubes packed too close for
+    /// any of them to be picked up cleanly.
+    pub may_nudge: HashSet<CrateId>,
+    /// Crates a supervisor has said to leave alone for now: never chosen
+    /// as cargo while listed. For putting first things first, such as
+    /// tidying a storage area before bringing it anything new.
+    pub hold_off: HashSet<CrateId>,
+    /// What went wrong this tick, if anything. Cleared at the start of
+    /// every [`drive_stacker`].
+    trouble: Option<Trouble>,
+    /// Which way to turn, +1 anticlockwise or −1 clockwise, when the short
+    /// way round is blocked. Cleared once facing where it wants.
+    turn_hint: Option<f64>,
     /// Crates recently given up on, and how long is left on each.
     blacklist: HashMap<CrateId, f32>,
     /// Spots recently found unreachable, and how long is left on each.
@@ -860,6 +914,10 @@ pub struct StackTask {
     settle_clock: f32,
     /// The direction the cargo is held in, slewed rather than snapped.
     facing: DVec3,
+    /// Where the machine was last tick, and how fast it has been moving
+    /// over the ground since: the task has no velocity of its own to read.
+    last_pos: Option<DVec3>,
+    speed: f64,
     /// The mast and arms. Public because the caller draws them.
     pub clamp: Clamp,
     /// Seconds spent on the current mast move.
@@ -875,6 +933,17 @@ pub struct StackTask {
     /// setting it every tick re-plans from scratch every tick and the
     /// agent never takes a step.
     final_approach: bool,
+    /// The free side of the spot the load is going in from, chosen when the
+    /// final approach begins: a point out along it. The standoff, the
+    /// line-up and the drive-in all come in from here. Taken instead from
+    /// wherever the machine happened to be, in a packed stockpile that side
+    /// could hold a stack, and the machine walked into it or drove the load
+    /// through it.
+    place_from: Option<DVec3>,
+    /// The same for the crate being fetched: a point out along the side it
+    /// is picked up from, chosen with the job as one the arms can get round
+    /// without touching anything else.
+    pick_from: Option<DVec3>,
     /// Seconds spent on the current creep, for the stall timeout.
     creep_clock: f32,
     /// Where the machine stood when it began backing out, so the
@@ -924,6 +993,8 @@ impl StackTask {
             rest_clock: 0.0,
             settle_clock: 0.0,
             facing: DVec3::X,
+            last_pos: None,
+            speed: 0.0,
             // Parked: mid-crate height, arms open.
             clamp: Clamp {
                 height: tuning.clamp_rest_height,
@@ -933,6 +1004,13 @@ impl StackTask {
             },
             lift_clock: 0.0,
             final_approach: false,
+            place_from: None,
+            pick_from: None,
+            supervised: false,
+            may_nudge: HashSet::new(),
+            hold_off: HashSet::new(),
+            trouble: None,
+            turn_hint: None,
             creep_clock: 0.0,
             withdraw_from: None,
             steer_to: None,
@@ -951,6 +1029,40 @@ impl StackTask {
     /// smoothly instead of flicking between the grid's four directions.
     pub fn facing(&self) -> DVec3 {
         self.facing
+    }
+
+    /// What went wrong this tick, if anything.
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.trouble
+    }
+
+    /// Forget what went wrong. A supervisor that has dealt with it, and is
+    /// handing the machine back, clears it: the task isn't driven while
+    /// supervised, so the report would otherwise still be there, stale, the
+    /// moment it is handed back.
+    pub fn clear_trouble(&mut self) {
+        self.trouble = None;
+    }
+
+    /// Turn the long way round, `sign` +1 anticlockwise or −1 clockwise,
+    /// until facing where it wants to.
+    pub fn turn_hint(&mut self, sign: f64) {
+        self.turn_hint = Some(sign.signum());
+    }
+
+    /// Hand the task the machine's heading, after something else has been
+    /// driving it.
+    ///
+    /// The facing only moves while the task is in control, so a site that
+    /// takes the machine over for a manoeuvre of its own leaves it wherever
+    /// it was. Handed back without this, the machine turns to that stale
+    /// heading, then has to turn square to its next crate again before it
+    /// can grip: measured, a 90 degree swing and back, for nothing.
+    pub fn set_facing(&mut self, facing: DVec3) {
+        let flat = DVec3::new(facing.x, facing.y, 0.0);
+        if flat.length_squared() > 1e-12 {
+            self.facing = flat.normalize();
+        }
     }
 
     /// Where the carried crate belongs this tick, if one is carried.
@@ -1039,7 +1151,8 @@ impl StackTask {
         self.clamp.width_target = self.tuning.open_width;
     }
 
-    fn blacklisted(&self, id: CrateId) -> bool {
+    /// Whether it is leaving crate `id` alone for now, having failed at it.
+    pub fn blacklisted(&self, id: CrateId) -> bool {
         self.blacklist.contains_key(&id)
     }
 
@@ -1067,6 +1180,34 @@ impl StackTask {
         self.skipped_spots.insert(id, self.tuning.spot_skip_time);
     }
 
+    /// Pass over the spot the current job is taking its load to, for a
+    /// while, so [`resume_stacker`] sends the load to another. For a
+    /// supervisor that has failed to get it there more than once.
+    pub fn skip_job_spot(&mut self) {
+        if let Some(job) = self.job {
+            self.skip_spot(job.spot);
+        }
+    }
+
+    /// Give up on the crate it is going for, empty-handed, and leave it
+    /// alone for a while: for a supervisor whose patience with the job has
+    /// run out, so the machine moves on to the next. A load in hand is left
+    /// to [`resume_stacker`] or [`release_on_ground`].
+    pub fn drop_job(&mut self, agent: &mut Agent3D) {
+        if self.carry.is_some() {
+            return;
+        }
+        if let Some(id) = self.target.or(self.job.map(|j| j.cargo)) {
+            self.blacklist_crate(id);
+        }
+        self.abandon(agent);
+    }
+
+    /// Leave crate `id` alone for a while, as if it had failed a job.
+    pub fn leave_alone(&mut self, id: CrateId) {
+        self.blacklist_crate(id);
+    }
+
     /// Give up on whatever is being carried or fetched.
     ///
     /// Every failure path routes through here, because the invariant
@@ -1075,6 +1216,7 @@ impl StackTask {
     /// kinematic crate — an invisible, immovable obstacle that nothing
     /// in a scene check would attribute to the stacker.
     fn abandon(&mut self, agent: &mut Agent3D) {
+        self.pick_from = None;
         self.target = None;
         self.job = None;
         self.state = StackState::Idle;
@@ -1228,6 +1370,10 @@ pub fn drive_stacker<T: TileSource>(
     crates: &[CrateInfo],
     dt: f32,
 ) -> StackAction {
+    task.trouble = None;
+    let here = agent_transform.pos;
+    task.speed = task.last_pos.map_or(0.0, |p| plane.flatten(here - p).length() / dt.max(1e-6) as f64);
+    task.last_pos = Some(here);
     // What to go round, refreshed every tick: crates move, land and get
     // dropped, and a list from when the route was planned is stale by the
     // time the walker reaches them.
@@ -1269,6 +1415,25 @@ fn stack_tick<T: TileSource>(
     // from. Read once per tick: the machine does not move inside it.
     let base = mast_base(ground, pos);
 
+    // The spot it is taking a load to has been closed under it: a
+    // supervisor found the stack there knocked about. Nothing goes on a
+    // stack like that; the load goes to another spot. Not once it is
+    // setting the load down, which must go through.
+    if task.carry.is_some()
+        && matches!(task.state, StackState::Hauling | StackState::Raising | StackState::Lining)
+        && task.job.is_some_and(|j| board.is_closed(j.spot))
+    {
+        if retarget(task, agent, board, plane, ground, src, crates, pos) {
+            return StackAction::None;
+        }
+        if task.supervised {
+            task.trouble = Some(Trouble::Stuck);
+            task.state = StackState::Stalled;
+            agent.stop();
+            return StackAction::Creep { velocity: DVec3::ZERO };
+        }
+    }
+
     // Keep the facing filtered rather than snapped. A 4-connected route
     // turns square corners, and snapping the hold direction swings the
     // cargo through an arc of twice the carry offset in a single tick.
@@ -1298,7 +1463,7 @@ fn stack_tick<T: TileSource>(
     .flatten()
     .and_then(|id| crates.iter().find(|c| c.id == id))
     .map(|c| {
-        let (_, into) = approach_pose(c.pos, c.rot, pos, task.tuning.clamp_standoff);
+        let (_, into) = approach_pose(c.pos, c.rot, task.pick_from.unwrap_or(pos), task.tuning.clamp_standoff);
         into
     });
 
@@ -1341,7 +1506,7 @@ fn stack_tick<T: TileSource>(
     // bearing to its centre — tiles are axis-aligned, so this is the
     // honest target either way.
     .map(|(p, rot)| {
-        let (_, into) = approach_pose(p, rot, pos, task.tuning.clamp_standoff);
+        let (_, into) = approach_pose(p, rot, task.place_from.unwrap_or(pos), task.tuning.clamp_standoff);
         yawed(into, -aim)
     });
 
@@ -1380,11 +1545,45 @@ fn stack_tick<T: TileSource>(
     // heading it puts the load down on. `Lining` before it is where
     // aiming is allowed to happen.
     if !matches!(task.state, StackState::Placing) {
-        let slew = (dt as f64 / 0.2).clamp(0.0, 1.0);
-        task.facing = (task.facing + (want.normalize_or_zero() - task.facing) * slew)
-            .normalize_or_zero();
-        if task.facing.length_squared() < 1e-12 {
-            task.facing = DVec3::X;
+        let want = want.normalize_or_zero();
+        let next = match task.turn_hint {
+            // The long way round, at the rate the slew turns a right angle.
+            Some(sign) => {
+                let yaw = task.facing.y.atan2(task.facing.x);
+                let to = want.y.atan2(want.x);
+                let left = ((to - yaw) * sign).rem_euclid(std::f64::consts::TAU);
+                let step = HINTED_TURN_RATE * dt as f64;
+                if left <= step || want.length_squared() < 1e-12 {
+                    task.turn_hint = None;
+                    want
+                } else {
+                    let y = yaw + sign * step;
+                    DVec3::new(y.cos(), y.sin(), 0.0)
+                }
+            }
+            None => {
+                let slew = (dt as f64 / 0.2).clamp(0.0, 1.0);
+                (task.facing + (want - task.facing) * slew).normalize_or_zero()
+            }
+        };
+        let next = if next.length_squared() < 1e-12 { DVec3::X } else { next };
+        // Never swing the arms or the load into something. Only in the
+        // states where the machine turns freely: gripping, lifting and
+        // setting down are close work that must go through with it.
+        let free = matches!(
+            task.state,
+            StackState::Idle
+                | StackState::Fetching
+                | StackState::Engaging
+                | StackState::Hauling
+                | StackState::Lining
+                | StackState::Withdrawing
+                | StackState::Settling
+        );
+        let blocked = free.then(|| turn_blocked(task, board, plane, ground, crates, pos, next)).flatten();
+        match blocked {
+            Some(id) => task.trouble = Some(Trouble::TurnBlocked(id)),
+            None => task.facing = next,
         }
     }
 
@@ -1405,15 +1604,14 @@ fn stack_tick<T: TileSource>(
     match task.state {
         StackState::Idle => {
             board.prune(plane, ground, crates, task.tuning);
-            let Some(job) = board.next_job(
-                plane,
-                ground,
-                pos,
-                crates,
-                task.tuning,
-                |id| task.blacklisted(id),
-                |s| task.spot_skipped(s),
-            ) else {
+            let chosen = choose_job(task, board, plane, ground, src, crates, pos);
+            if chosen.from_skipped {
+                task.skipped_spots.clear();
+            }
+            let Some(job) = chosen.job else {
+                if let Some(id) = chosen.unpickable {
+                    task.trouble = Some(Trouble::NoPickable(id));
+                }
                 return StackAction::NoJob;
             };
             let Some(next) = crates.iter().find(|c| c.id == job.cargo) else {
@@ -1434,7 +1632,9 @@ fn stack_tick<T: TileSource>(
             // goal off the grid, so the fetch never completes. The real fix
             // is an explicit approach leg after the walk, not a different
             // walk goal.
-            let approach = approach_tile_at(plane, pos, next.pos, 1);
+            let side = pick_side(task, next, crates, plane, ground, src, pos).unwrap_or(DVec3::X);
+            task.pick_from = Some(next.pos + side * 2.0);
+            let approach = plane.pos_to_tile(next.pos + side * plane.tile_size_m as f64);
             agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
             // **Fetching ignores the ring.** A loose crate can easily be
             // lying inside it — the agent drops them nearby as it works —
@@ -1479,7 +1679,15 @@ fn stack_tick<T: TileSource>(
             // approach face is re-chosen from the crate's actual pose when
             // lining up.
             if task.fetch_at.is_some_and(|at| plane.flatten(info.pos - at).length() > FETCH_REPLAN_SHIFT) {
-                let approach = approach_tile_at(plane, pos, info.pos, 1);
+                // From a side it can still get round, now it is here.
+                let Some(side) = pick_side(task, &info, crates, plane, ground, src, pos) else {
+                    task.trouble = Some(Trouble::NoPickable(id));
+                    task.blacklist_crate(id);
+                    task.abandon(agent);
+                    return StackAction::None;
+                };
+                task.pick_from = Some(info.pos + side * 2.0);
+                let approach = plane.pos_to_tile(info.pos + side * plane.tile_size_m as f64);
                 agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
                 plan_around(agent, plane, src, pos, &Default::default());
                 task.fetch_at = Some(info.pos);
@@ -1487,6 +1695,28 @@ fn stack_tick<T: TileSource>(
 
             // Close enough, and on the ground rather than mid-air.
             let reach = plane.flatten(info.pos - pos).length();
+            // A walker that has stopped short of it (arrived at a tile the
+            // crate has since been shoved off, or knocked off its route)
+            // plans again from where it is. Left alone it stood there
+            // fetching forever: measured after a quake, 15 minutes.
+            if reach > task.tuning.pickup_reach && matches!(agent.state, AgentState::Idle | AgentState::Arrived) {
+                let Some(side) = pick_side(task, &info, crates, plane, ground, src, pos) else {
+                    task.trouble = Some(Trouble::NoPickable(id));
+                    task.blacklist_crate(id);
+                    task.abandon(agent);
+                    return StackAction::None;
+                };
+                task.pick_from = Some(info.pos + side * 2.0);
+                let approach = plane.pos_to_tile(info.pos + side * plane.tile_size_m as f64);
+                agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
+                if !plan_around(agent, plane, src, pos, &Default::default()) {
+                    task.trouble = Some(Trouble::Stuck);
+                    task.blacklist_crate(id);
+                    task.abandon(agent);
+                    return StackAction::None;
+                }
+                task.fetch_at = Some(info.pos);
+            }
             let grounded = super::grounded(agent, pos, ground);
             if reach <= task.tuning.pickup_reach && grounded {
                 // Not while it is still moving. Squaring up to a crate
@@ -1512,6 +1742,7 @@ fn stack_tick<T: TileSource>(
 
             // Getting nowhere, or nowhere to get to.
             if agent.stuck() || agent.state == AgentState::Blocked {
+                task.trouble = Some(Trouble::Stuck);
                 task.blacklist_crate(id);
                 task.abandon(agent);
             }
@@ -1547,7 +1778,7 @@ fn stack_tick<T: TileSource>(
             // cardinal face instead, so the drive-in runs square to a face
             // and the arms pass along two sides rather than into a corner.
             let (stand, into) =
-                approach_pose(info.pos, info.rot, pos, task.tuning.clamp_standoff);
+                approach_pose(info.pos, info.rot, task.pick_from.unwrap_or(pos), task.tuning.clamp_standoff);
             let lined_up = plane.flatten(pos - stand).length() <= task.tuning.creep_tolerance * 4.0;
 
             // Turned to face it, as well as the clamp at height and open.
@@ -1757,11 +1988,11 @@ fn stack_tick<T: TileSource>(
 
             // The job may have gone from under us between ticks.
             let Some(job) = task.job else {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             };
             if !shut {
                 if task.lift_clock >= task.tuning.lift_timeout {
-                    return release_here(task, agent, pose);
+                    return give_up(task, agent, pose);
                 }
                 return StackAction::Creep { velocity: DVec3::ZERO };
             }
@@ -1770,6 +2001,8 @@ fn stack_tick<T: TileSource>(
             carry.squaring = None;
             task.carry = Some(carry);
             task.final_approach = false;
+            task.place_from = None;
+            task.pick_from = None;
             task.lift_clock = 0.0;
             // Step 3: lift a little, not to full height. Travelling with
             // the load high is what makes a laden machine tip. Relative
@@ -1781,14 +2014,15 @@ fn stack_tick<T: TileSource>(
             // Plan the haul before lifting, and put the crate straight back
             // down if there is nowhere to take it — no spot reachable at
             // all.
-            let approach =
-                approach_tile_at(plane, pos, board.column(job.spot, plane, ground), 1);
+            let blocked = board.blocked_tiles();
+            let depth = (task.tuning.haul_standoff / plane.tile_size_m as f64).ceil() as i32;
+            let approach = placing_tile_at(plane, src, &blocked, pos, board.column(job.spot, plane, ground), depth);
             agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
-            if !plan_around(agent, plane, src, pos, &board.blocked_tiles())
+            if !plan_around(agent, plane, src, pos, &blocked)
                 && !retarget(task, agent, board, plane, ground, src, crates, pos)
             {
                 task.blacklist_crate(carry.id);
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
             // `retarget` leaves the task `Hauling`; this one lifts first.
             task.state = StackState::Lifting;
@@ -1817,12 +2051,12 @@ fn stack_tick<T: TileSource>(
             // Tipped over while lifting: put it down where it is rather
             // than swinging it around.
             if tipped(agent_transform, ground, task.tuning) {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             task.lift_clock += dt;
             if task.lift_clock >= task.tuning.lift_timeout {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             if task.clamp.step(&task.tuning, dt) {
@@ -1849,10 +2083,10 @@ fn stack_tick<T: TileSource>(
             let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             };
             if tipped(agent_transform, ground, task.tuning) {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             // Re-read the live top every tick rather than latching it on
@@ -1875,7 +2109,7 @@ fn stack_tick<T: TileSource>(
                 return StackAction::Creep { velocity: DVec3::ZERO };
             }
             if timed_out {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             // At height, still standing off the pile. Step 5: go in.
@@ -1902,7 +2136,7 @@ fn stack_tick<T: TileSource>(
             let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             };
             let (column, rot) = board.place_target(job.spot, plane, ground, crates, task.tuning);
 
@@ -1914,7 +2148,7 @@ fn stack_tick<T: TileSource>(
                 if retarget(task, agent, board, plane, ground, src, crates, pos) {
                     return StackAction::None;
                 }
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             // Creep in until the **cargo** is over the column. The load is
@@ -1949,7 +2183,7 @@ fn stack_tick<T: TileSource>(
             // aligning at `carry_forward` puts the load over the stack
             // while the machine is still turning, and the crates touch.
             let (stand, into) =
-                approach_pose(column, rot, pos, task.tuning.clamp_standoff);
+                approach_pose(column, rot, task.place_from.unwrap_or(pos), task.tuning.clamp_standoff);
             // Twisted by the load's own residual square-up, so the
             // *cargo* — not just the machine — arrives square to the box
             // below. See `Carry::square_yaw`.
@@ -2036,10 +2270,10 @@ fn stack_tick<T: TileSource>(
             let pose = carried_pose(pos, task.facing, task.clamp, carry, base);
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             };
             if tipped(agent_transform, ground, task.tuning) {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             // Step 7: down until the load is resting on the measured top
@@ -2156,12 +2390,12 @@ fn stack_tick<T: TileSource>(
             // and the cargo is sweeping the scene sideways. Put it down
             // where it is rather than carrying on.
             if tipped(agent_transform, ground, task.tuning) {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             // Cargo is in hand, so set it down rather than drop to Idle.
             let Some(job) = task.job else {
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             };
             // Can't get there: wedged on the way, or no route at all. Take
             // the load to the next spot with room instead, and only put it
@@ -2170,10 +2404,18 @@ fn stack_tick<T: TileSource>(
             // sitting where the machine has to stand stalls it right there,
             // and checking only afterwards left it stalled for good.
             if agent.stuck() || agent.state == AgentState::Blocked {
+                task.trouble = Some(Trouble::Stuck);
+                if task.supervised {
+                    // Stuck with a load: the supervisor decides whether to
+                    // back out, try another spot or set it down.
+                    task.state = StackState::Stalled;
+                    agent.stop();
+                    return StackAction::Creep { velocity: DVec3::ZERO };
+                }
                 if retarget(task, agent, board, plane, ground, src, crates, pos) {
                     return StackAction::None;
                 }
-                return release_here(task, agent, pose);
+                return give_up(task, agent, pose);
             }
 
             let (column, rot) = board.place_target(job.spot, plane, ground, crates, task.tuning);
@@ -2253,8 +2495,14 @@ fn stack_tick<T: TileSource>(
                     // tick would re-plan every tick and the agent would
                     // never take a step (see above). `Lining` is what
                     // corrects per tick, once the mast is at height.
+                    // From a free side: the one facing the machine if its
+                    // lane is clear out past the standoff, else the next.
+                    let depth = (task.tuning.haul_standoff / plane.tile_size_m as f64).ceil() as i32;
+                    let side = placing_tile_at(plane, src, &board.blocked_tiles(), pos, column, depth);
+                    let from = plane.tile_center(side.0, side.1, ground);
+                    task.place_from = Some(from);
                     let (aim, _) =
-                        approach_pose(column, rot, pos, task.tuning.haul_standoff);
+                        approach_pose(column, rot, from, task.tuning.haul_standoff);
                     agent.set_goal(DVec3::new(aim.x, aim.y, ground.height(DVec2::new(aim.x, aim.y))));
                     // Planned with the stack **unblocked**. The standing
                     // spot is inside the site tile, and
@@ -2289,7 +2537,21 @@ fn stack_tick<T: TileSource>(
                 // not matter here — this branch only runs inside
                 // `place_reach`, where the load is still clear of the
                 // pile, and `Lining` drives it to the exact pose.
-                if agent.state == AgentState::Arrived {
+                //
+                // Or near enough the standing spot, which is the same
+                // argument: `Lining` takes it the rest of the way. The
+                // walker brakes hard into its goal and then inches the last
+                // few tens of centimetres, and beside a standing stack its
+                // avoidance pushes back against that, so it settled in at a
+                // few centimetres a second. Measured on 1 m tiles: 1.5 to
+                // 6.5 s of every placement spent crawling there.
+                //
+                // Only once it has slowed, though: near the spot it can
+                // still be braking from walking pace, and raising stops the
+                // machine dead, which from 1.2 m/s was a jolt.
+                let near = task.speed <= CRAWL_SPEED
+                    && agent.goal.is_some_and(|g| plane.flatten(g - pos).length() <= agent.tuning.goal_radius * 1.5);
+                if agent.state == AgentState::Arrived || near {
                     agent.stop();
                     task.lift_clock = 0.0;
                     task.creep_clock = 0.0;
@@ -2307,6 +2569,13 @@ fn stack_tick<T: TileSource>(
             }
 
             StackAction::None
+        }
+
+        StackState::Stalled => {
+            // Keep reporting while stalled, so a supervisor that looks late
+            // still sees why.
+            task.trouble = task.trouble.or(Some(Trouble::Stuck));
+            StackAction::Creep { velocity: DVec3::ZERO }
         }
 
         StackState::Settling => {
@@ -2431,17 +2700,99 @@ fn retarget<T: TileSource>(
     // spot it is held above.
     let others: Vec<CrateInfo> = crates.iter().filter(|c| c.id != job.cargo).copied().collect();
     while let Some(spot) = board.open_spot(plane, ground, &others, task.tuning, |s| task.spot_skipped(s)) {
-        let approach = approach_tile_at(plane, from, board.column(spot, plane, ground), 1);
+        let blocked = board.blocked_tiles();
+        let depth = (task.tuning.haul_standoff / plane.tile_size_m as f64).ceil() as i32;
+        let approach = placing_tile_at(plane, src, &blocked, from, board.column(spot, plane, ground), depth);
         agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
-        if plan_around(agent, plane, src, from, &board.blocked_tiles()) {
+        if plan_around(agent, plane, src, from, &blocked) {
             task.job = Some(Job { cargo: job.cargo, spot });
             task.final_approach = false;
+            task.place_from = None;
             task.state = StackState::Hauling;
             return true;
         }
         task.skip_spot(spot);
     }
     false
+}
+
+/// A step has failed while holding a load. Unsupervised, put it down where
+/// it is, as the task always has. Supervised, stop and hold it, and say so:
+/// letting go is the supervisor's decision, and it may have a better one
+/// than dropping a crate off the ground wherever the machine stands.
+fn give_up(task: &mut StackTask, agent: &mut Agent3D, pose: CarryPose) -> StackAction {
+    if task.supervised && task.carry.is_some() {
+        task.state = StackState::Stalled;
+        task.trouble = Some(Trouble::WouldDrop);
+        agent.stop();
+        return StackAction::Creep { velocity: DVec3::ZERO };
+    }
+    release_here(task, agent, pose)
+}
+
+/// Give a stalled or interrupted task its machine back.
+///
+/// Empty-handed, it starts over from Idle. Holding a load, it plans the haul
+/// afresh from where it now stands: to the spot it was going to, else to
+/// another with room. Returns false, and stays [`StackState::Stalled`], if
+/// there is nowhere it can take the load from here.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_stacker<T: TileSource>(
+    task: &mut StackTask,
+    agent: &mut Agent3D,
+    board: &JobBoard,
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    crates: &[CrateInfo],
+    pos: DVec3,
+) -> bool {
+    task.trouble = None;
+    task.turn_hint = None;
+    task.final_approach = false;
+    task.place_from = None;
+    task.creep_clock = 0.0;
+    task.lift_clock = 0.0;
+    task.last_pos = None;
+    if task.carry.is_none() {
+        task.abandon(agent);
+        return true;
+    }
+    task.state = StackState::Hauling;
+    if let Some(job) = task.job.filter(|j| !task.spot_skipped(j.spot)) {
+        let blocked = board.blocked_tiles();
+        let depth = (task.tuning.haul_standoff / plane.tile_size_m as f64).ceil() as i32;
+        let approach = placing_tile_at(plane, src, &blocked, pos, board.column(job.spot, plane, ground), depth);
+        agent.set_goal(plane.tile_center(approach.0, approach.1, ground));
+        if plan_around(agent, plane, src, pos, &blocked) {
+            return true;
+        }
+    }
+    if retarget(task, agent, board, plane, ground, src, crates, pos) {
+        return true;
+    }
+    task.state = StackState::Stalled;
+    false
+}
+
+/// Put the load down where the machine stands, **on the ground**: lowered
+/// to rest on what is under it rather than let go wherever the arms are.
+/// The task goes Idle. For a supervisor that has found somewhere clear to
+/// set a load down; the crate is a loose one after this, like any other.
+pub fn release_on_ground(task: &mut StackTask, agent: &mut Agent3D, ground: &Heightfield, pos: DVec3) -> StackAction {
+    let Some(carry) = task.carry else { return StackAction::None };
+    let base = mast_base(ground, pos);
+    let mut pose = carried_pose(pos, task.facing, task.clamp, carry, base);
+    pose.pos.z = ground.height(glam::DVec2::new(pose.pos.x, pose.pos.y)) + carry.half_extents[2];
+    task.carry = None;
+    task.job = None;
+    task.target = None;
+    task.state = StackState::Idle;
+    task.trouble = None;
+    agent.stop();
+    task.clamp.target = task.tuning.clamp_rest_height;
+    task.clamp.width_target = task.tuning.open_width;
+    StackAction::Release { id: carry.id, pose, velocity: DVec3::ZERO }
 }
 
 /// Put the carried crate down where the agent is standing.
@@ -2647,9 +2998,274 @@ fn approach_tile_at(plane: NavPlane, from: DVec3, target: DVec3, tiles: i32) -> 
     plane.pos_to_tile(target + step * (plane.tile_size_m as f64) * tiles as f64)
 }
 
+/// Slow enough to stop dead without a jolt, m/s: the walker's own crawl
+/// into a goal.
+const CRAWL_SPEED: f64 = 0.25;
+/// How fast a hinted turn goes round, rad/s.
+const HINTED_TURN_RATE: f64 = 2.5;
+
+/// What an idle stacker would take on: see [`choose_job`].
+struct Chosen {
+    job: Option<Job>,
+    /// It is on a spot the task was passing over, the only one left.
+    from_skipped: bool,
+    /// With no job, the nearest crate waiting that it can't pick up.
+    unpickable: Option<CrateId>,
+}
+
+/// The job an idle stacker takes from where it stands. Only crates it can
+/// get its arms round without touching anything else: knocked down among
+/// the stacks, a crate with no clear side is left for a supervisor to shove
+/// into the open, since going in after it anyway is how stacks get knocked
+/// over. Spots are passed over only while there are others to use: with
+/// every other spot closed or full, one passed over is still better than
+/// standing idle until its time is up.
+#[allow(clippy::too_many_arguments)]
+fn choose_job<T: TileSource>(
+    task: &StackTask,
+    board: &JobBoard,
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    crates: &[CrateInfo],
+    pos: DVec3,
+) -> Chosen {
+    let placed: HashSet<CrateId> = board.all_placed().collect();
+    let loose: Vec<&CrateInfo> = crates
+        .iter()
+        .filter(|c| !c.carried_by_other && !placed.contains(&c.id) && !task.blacklisted(c.id) && !task.hold_off.contains(&c.id))
+        .collect();
+    let unpickable: HashSet<CrateId> = loose
+        .iter()
+        .filter(|c| pick_side(task, c, crates, plane, ground, src, pos).is_none())
+        .map(|c| c.id)
+        .collect();
+    let excluded = |id: CrateId| task.blacklisted(id) || unpickable.contains(&id) || task.hold_off.contains(&id);
+    let mut job = board.next_job(plane, ground, pos, crates, task.tuning, excluded, |s| task.spot_skipped(s));
+    let mut from_skipped = false;
+    if job.is_none() && !task.skipped_spots.is_empty() {
+        job = board.next_job(plane, ground, pos, crates, task.tuning, excluded, |_| false);
+        from_skipped = job.is_some();
+    }
+    let unpickable = job.is_none().then(|| {
+        loose
+            .iter()
+            .filter(|c| unpickable.contains(&c.id))
+            .min_by(|a, b| plane.flatten(a.pos - pos).length().total_cmp(&plane.flatten(b.pos - pos).length()))
+            .map(|c| c.id)
+    });
+    Chosen { job, from_skipped, unpickable: unpickable.flatten() }
+}
+
+/// Whether an idle stacker standing at `pos` would find a job: for a
+/// supervisor with the machine off doing something else (going to park,
+/// say) to know there is work to come back for.
+#[allow(clippy::too_many_arguments)]
+pub fn job_waiting<T: TileSource>(
+    task: &StackTask,
+    board: &JobBoard,
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    crates: &[CrateInfo],
+    pos: DVec3,
+) -> bool {
+    choose_job(task, board, plane, ground, src, crates, pos).job.is_some()
+}
+
+/// The side of `c` to pick it up from: a unit face normal, the one facing
+/// the machine first, whose standoff and driven-in poses leave the open arms
+/// and the body touching nothing but `c`, standing on walkable ground.
+/// `None` if every side is crowded, or if something is resting on `c`:
+/// pulled out from under another crate, it would bring that one down.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_side<T: TileSource>(
+    task: &StackTask,
+    c: &CrateInfo,
+    crates: &[CrateInfo],
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    pos: DVec3,
+) -> Option<DVec3> {
+    if crates.iter().any(|o| resting_on(o, c)) {
+        return None;
+    }
+    let toward = plane.flatten(pos - c.pos).normalize_or_zero();
+    let mut sides = grip_sides(c)?;
+    sides.sort_by(|a, b| b.dot(toward).total_cmp(&a.dot(toward)));
+    sides.into_iter().find(|n| side_blockers(task, c, crates, plane, ground, src, *n).is_some_and(|b| b.is_empty()))
+}
+
+/// Is `top` sitting on `under`: over it, a layer up?
+fn resting_on(top: &CrateInfo, under: &CrateInfo) -> bool {
+    let h = under.layer_height();
+    top.id != under.id && (top.pos - under.pos).truncate().length() < h * 0.75 && top.pos.z > under.pos.z + h * 0.5
+}
+
+/// The four sides `c` can be gripped from, as unit face normals: those of
+/// the two box axes lying flattest, whichever face it came to rest on, so a
+/// cube knocked onto its side is gripped as well as one standing. `None` if
+/// it is up on an edge or a corner, with no side to grip.
+pub fn grip_sides(c: &CrateInfo) -> Option<[DVec3; 4]> {
+    let mut axes = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].map(|a| c.rot * a);
+    axes.sort_by(|a, b| a.z.abs().total_cmp(&b.z.abs()));
+    if axes[1].z.abs() > 0.5 {
+        return None;
+    }
+    let flat = |v: glam::Vec3| DVec3::new(v.x as f64, v.y as f64, 0.0).normalize_or_zero();
+    let (ax, ay) = (flat(axes[0]), flat(axes[1]));
+    Some([ax, -ax, ay, -ay])
+}
+
+/// What is in the way of picking `c` up from side `n`: every crate the
+/// body would touch, at the standoff and driven in. `None` if the machine
+/// couldn't stand there at all. Crates in [`StackTask::may_nudge`] don't
+/// count.
+///
+/// The body only. The clamp arms have no collider and pass through the
+/// stacks beside a cube harmlessly, as they do setting one down in a packed
+/// area; counting them made nearly every stacked cube in a packed area
+/// impossible to pick up, so a crooked one could never be taken off.
+#[allow(clippy::too_many_arguments)]
+pub fn side_blockers<T: TileSource>(
+    task: &StackTask,
+    c: &CrateInfo,
+    crates: &[CrateInfo],
+    plane: NavPlane,
+    ground: &Heightfield,
+    src: &T,
+    n: DVec3,
+) -> Option<Vec<CrateId>> {
+    let carried = task.carry.map(|k| k.id);
+    let ignore = |id: CrateId| id == c.id || Some(id) == carried || task.may_nudge.contains(&id);
+    let mut out = Vec::new();
+    for d in [task.tuning.clamp_standoff, task.tuning.carry_forward] {
+        let at = c.pos + n * d;
+        let tile = plane.pos_to_tile(at);
+        if src.blocks(tile.0, tile.1) {
+            return None;
+        }
+        let base = mast_base(ground, at);
+        let stand = DVec3::new(at.x, at.y, base + task.tuning.body_half[2]);
+        let clamp = Clamp {
+            height: grip_target_for(c, base),
+            target: grip_target_for(c, base),
+            width: task.tuning.open_width,
+            width_target: task.tuning.open_width,
+        };
+        let mut body = super::footprint::footprint(stand, -n, &task.tuning, clamp, None, base);
+        body.parts.truncate(1);
+        for id in body.hits(crates, ignore) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Would turning to `next` swing the arms or the load into a crate they are
+/// not touching already? The crate, if so.
+///
+/// Only new contacts count: a machine already brushing something must still
+/// be able to turn away from it. The crate being gripped and the stack the
+/// load is going onto are the machine's business and are left out.
+fn turn_blocked(
+    task: &StackTask,
+    board: &JobBoard,
+    plane: NavPlane,
+    ground: &Heightfield,
+    crates: &[CrateInfo],
+    pos: DVec3,
+    next: DVec3,
+) -> Option<CrateId> {
+    let _ = plane;
+    let base = mast_base(ground, pos);
+    let own = task.job.map(|j| board.placed(j.spot).to_vec()).unwrap_or_default();
+    let carried = task.carry.map(|c| c.id);
+    let ignore = |id: CrateId| Some(id) == carried || Some(id) == task.target || own.contains(&id);
+    let now = super::footprint::footprint(pos, task.facing, &task.tuning, task.clamp, task.carry, base).hits(crates, ignore);
+    let then = super::footprint::footprint(pos, next, &task.tuning, task.clamp, task.carry, base).hits(crates, ignore);
+    then.into_iter().find(|id| !now.contains(id))
+}
+
+/// The tile to stand on beside a spot to set a load down on it.
+///
+/// The side facing `from` if it is free, as [`approach_tile_at`] picks;
+/// otherwise the next side round toward `from`, then the others. A spot in
+/// a packed stockpile has stacks on some sides, and routing to the tile of
+/// a standing stack is a route that can never be walked: the load was put
+/// straight back down where it was lifted.
+///
+/// Free means the whole lane out `depth` tiles, not just the first: the
+/// machine stands off further than one tile, and a stack two tiles out on
+/// an otherwise open side is where it would stand. Failing that, any side
+/// whose first tile is free; failing that, the facing side, so the caller's
+/// planning decides.
+fn placing_tile_at<T: TileSource>(
+    plane: NavPlane,
+    src: &T,
+    blocked: &HashSet<(i32, i32)>,
+    from: DVec3,
+    target: DVec3,
+    depth: i32,
+) -> (i32, i32) {
+    let d = plane.flatten(from - target);
+    let sign = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+    let (major, minor) = if d.x.abs() >= d.y.abs() {
+        (DVec3::new(sign(d.x), 0.0, 0.0), DVec3::new(0.0, sign(d.y), 0.0))
+    } else {
+        (DVec3::new(0.0, sign(d.y), 0.0), DVec3::new(sign(d.x), 0.0, 0.0))
+    };
+    let free = |step: DVec3, n: i32| {
+        (1..=n).all(|k| {
+            let t = plane.pos_to_tile(target + step * (plane.tile_size_m as f64 * k as f64));
+            !src.blocks(t.0, t.1) && !blocked.contains(&t)
+        })
+    };
+    let sides = [major, minor, -minor, -major];
+    for n in [depth.max(1), 1] {
+        if let Some(step) = sides.into_iter().find(|s| free(*s, n)) {
+            return plane.pos_to_tile(target + step * plane.tile_size_m as f64);
+        }
+    }
+    approach_tile_at(plane, from, target, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Beside a spot whose facing side holds a stack, the load goes to the
+    /// next free side rather than onto the stack's tile.
+    #[test]
+    fn a_placing_tile_skips_sides_taken_by_stacks() {
+        struct Open;
+        impl TileSource for Open {
+            fn dims(&self) -> (u32, u32) {
+                (10, 10)
+            }
+            fn blocks(&self, c: i32, r: i32) -> bool {
+                c < 0 || r < 0 || c >= 10 || r >= 10
+            }
+        }
+        let plane = NavPlane::new((10, 10), 1.0);
+        let spot = plane.tile_xy(5, 5).extend(0.0);
+        let from = spot + DVec3::new(4.0, 1.0, 0.0);
+        let none = HashSet::new();
+        assert_eq!(placing_tile_at(plane, &Open, &none, from, spot, 1), (6, 5), "the side facing the machine");
+        let east = HashSet::from([(6, 5)]);
+        // Next toward the machine: north, which is row 4.
+        assert_eq!(placing_tile_at(plane, &Open, &east, from, spot, 1), (5, 4));
+        let three = HashSet::from([(6, 5), (5, 4), (5, 6)]);
+        assert_eq!(placing_tile_at(plane, &Open, &three, from, spot, 1), (4, 5), "the far side, as a last resort");
+        // A stack two tiles out on the facing side takes that side too, when
+        // the machine stands off further than one tile.
+        let two_out = HashSet::from([(7, 5)]);
+        assert_eq!(placing_tile_at(plane, &Open, &two_out, from, spot, 3), (5, 4));
+        assert_eq!(placing_tile_at(plane, &Open, &two_out, from, spot, 1), (6, 5));
+    }
 
     fn tuning() -> StackTuning {
         StackTuning::for_agent_and_crate(
@@ -2659,6 +3275,84 @@ mod tests {
             3,
             WalkTuning3D::default(),
         )
+    }
+
+    /// Whatever the tile size, the placing reach covers the distance a
+    /// loaded walker is held off a standing stack: the haul standoff, the
+    /// walker's acceptance radius, and the stack's half-width. On 1 m tiles
+    /// the tile-derived reach alone fell 0.4 m short of where the walker
+    /// actually stopped, and the second crate was never placed.
+    #[test]
+    fn the_placing_reach_covers_the_loaded_standoff_on_small_tiles() {
+        for tile in [1.0, 1.5, 2.0] {
+            let walk = WalkTuning3D::default();
+            let t = StackTuning::for_agent_and_crate([0.4, 0.4, 0.35], [0.49, 0.49, 0.49], tile, 2, walk);
+            let held_off = t.haul_standoff + walk.goal_radius + 0.49;
+            assert!(t.place_reach >= held_off - 1e-9, "tile {tile}: reach {} < {held_off}", t.place_reach);
+        }
+    }
+
+    /// A crate with another resting on it is never picked up: the top one
+    /// goes first. Taking a stack apart, pulling out its bottom would bring
+    /// the rest down.
+    #[test]
+    fn a_crate_with_another_on_it_is_not_pickable() {
+        struct Open;
+        impl TileSource for Open {
+            fn dims(&self) -> (u32, u32) {
+                (20, 20)
+            }
+            fn blocks(&self, c: i32, r: i32) -> bool {
+                c < 0 || r < 0 || c >= 20 || r >= 20
+            }
+        }
+        let plane = NavPlane::new((20, 20), 1.5);
+        let ground = Heightfield::flat(DVec2::splat(0.0), DVec2::splat(30.0), 0.0);
+        let task = StackTask::new(tuning());
+        let at = plane.tile_xy(10, 10).extend(0.5);
+        let info = |id: u32, pos: DVec3| CrateInfo {
+            id: CrateId(id),
+            pos,
+            rot: Quat::IDENTITY,
+            half_extents: [0.5; 3],
+            carried_by_other: false,
+            sleeping: true,
+        };
+        let crates = [info(0, at), info(1, at + DVec3::Z)];
+        let from = at + DVec3::new(5.0, 0.0, 0.0);
+        assert!(pick_side(&task, &crates[0], &crates, plane, &ground, &Open, from).is_none(), "the bottom");
+        assert!(pick_side(&task, &crates[1], &crates, plane, &ground, &Open, from).is_some(), "the top");
+    }
+
+    /// A turn that would swing the open arms into a crate is refused, and
+    /// names the crate; turning the other way, clear of it, is not. A crate
+    /// the arms already touch doesn't block turning away from it.
+    #[test]
+    fn a_turn_into_a_crate_is_blocked_and_one_away_is_not() {
+        let t = tuning();
+        let mut task = StackTask::new(t);
+        task.facing = DVec3::X;
+        let plane = NavPlane::new((20, 20), 1.5);
+        let ground = Heightfield::flat(DVec2::splat(0.0), DVec2::splat(30.0), 0.0);
+        let board = JobBoard::new(Vec::new());
+        let pos = DVec3::new(15.0, 15.0, t.body_half[2]);
+        let crate_at = |id: u32, at: DVec3| CrateInfo {
+            id: CrateId(id),
+            pos: at,
+            rot: Quat::IDENTITY,
+            half_extents: [0.5; 3],
+            carried_by_other: false,
+            sleeping: true,
+        };
+        // Off to the left, where an arm reaches once turned a quarter: not
+        // between the arms, where a crate being gripped would be, but
+        // across one of them.
+        let beside = [crate_at(7, pos + DVec3::new(t.open_width * 0.5 + 0.4, t.carry_forward, 0.5 - t.body_half[2]))];
+        assert_eq!(turn_blocked(&task, &board, plane, &ground, &beside, pos, DVec3::Y), Some(CrateId(7)));
+        assert_eq!(turn_blocked(&task, &board, plane, &ground, &beside, pos, DVec3::NEG_Y), None);
+        // Already touching it, turning away is allowed.
+        task.facing = DVec3::Y;
+        assert_eq!(turn_blocked(&task, &board, plane, &ground, &beside, pos, DVec3::X), None);
     }
 
     /// The clamp, parked.

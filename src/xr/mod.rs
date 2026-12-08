@@ -1,8 +1,9 @@
 //! OpenXR on wgpu (Vulkan): the runtime picks the GPU the headset is on, wgpu
 //! renders into the runtime's stereo swapchain (one image, two array
 //! layers), and both controllers come back as a grip pose plus a handful of
-//! inputs. Deliberately small: one projection layer, no multiview, no
-//! hand tracking.
+//! inputs, and, where the runtime has XR_EXT_hand_tracking (SteamVR does,
+//! driven by Index finger sensing), the 26 hand joints. Deliberately small:
+//! one projection layer, no multiview.
 //!
 //! ```ignore
 //! let mut xr = Xr::new("app", CharacterGpu::required_features())?;
@@ -35,6 +36,8 @@ pub type Error = Box<dyn std::error::Error>;
 pub struct Hand {
     /// Grip pose, when tracked.
     pub pose: Option<Mat4>,
+    /// Aim pose (-Z = where the controller points), when tracked.
+    pub aim: Option<Mat4>,
     /// Squeeze 0..1.
     pub grip: f32,
     pub trigger: f32,
@@ -45,6 +48,37 @@ pub struct Hand {
     pub secondary: bool,
     /// Thumbstick pressed in (trackpad click on Vive); held.
     pub stick_click: bool,
+    /// Thumb resting on the stick, a face button or the trackpad (Index, Touch).
+    pub thumb_touch: bool,
+    /// Where the thumb is on the Index trackpad (-1..1, +y up), while `pad_touch`.
+    pub pad: Vec2,
+    /// Thumb on the Index trackpad.
+    pub pad_touch: bool,
+    /// Index finger resting on the trigger (Index, Touch).
+    pub index_touch: bool,
+    /// The hand's joints from hand tracking, when the runtime gives them.
+    pub joints: Option<HandJoints>,
+}
+
+/// XR_EXT_hand_tracking's 26 joints in stage space, indexed by [`joint`]:
+/// palm, wrist, then thumb (metacarpal, proximal, distal, tip) and index,
+/// middle, ring, little (metacarpal, proximal, intermediate, distal, tip).
+/// Each pose has -Z toward the fingertip and +Y out of the back of the hand.
+#[derive(Clone, Copy, Debug)]
+pub struct HandJoints {
+    pub pose: [Mat4; 26],
+    /// Rough flesh radius at each joint, metres.
+    pub radius: [f32; 26],
+}
+
+/// Joint indices into [`HandJoints`].
+pub mod joint {
+    pub const PALM: usize = 0;
+    pub const WRIST: usize = 1;
+    /// First joint (metacarpal) of thumb, index, middle, ring, little.
+    pub const FINGER: [usize; 5] = [2, 6, 11, 16, 21];
+    pub const THUMB_TIP: usize = 5;
+    pub const INDEX_TIP: usize = 10;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +95,9 @@ pub struct Frame {
     pub hands: [Hand; 2],
     /// Head pose in stage space (between the eyes).
     pub head: Mat4,
+    /// `[left, right]` foot trackers (XR_HTCX_vive_tracker_interaction, role
+    /// Left/Right Foot or Ankle in SteamVR's Manage Trackers), when tracked.
+    pub feet: [Option<Mat4>; 2],
     /// Seconds since the previous rendered frame.
     pub dt: f32,
     image: usize,
@@ -90,8 +127,25 @@ struct Input {
     primary: xr::Action<bool>,
     secondary: xr::Action<bool>,
     stick_click: xr::Action<bool>,
+    thumb_touch: xr::Action<bool>,
+    index_touch: xr::Action<bool>,
+    pad: xr::Action<xr::Vector2f>,
+    pad_touch: xr::Action<bool>,
+    /// Each controller's rumble.
+    haptic: xr::Action<xr::Haptic>,
     spaces: [xr::Space; 2],
+    aim_spaces: [xr::Space; 2],
     paths: [xr::Path; 2],
+    /// Left, right; None without hand tracking.
+    trackers: Option<[xr::HandTracker; 2]>,
+    /// Foot trackers; None without the vive tracker extension.
+    feet: Option<Feet>,
+}
+
+/// One pose per tracker role: left foot, right foot, then left and right
+/// ankle where the runtime knows those roles.
+struct Feet {
+    spaces: Vec<xr::Space>,
 }
 
 /// The OpenXR session and the wgpu device it renders with. Fields drop in
@@ -134,6 +188,8 @@ impl Xr {
         }
         let mut exts = xr::ExtensionSet::default();
         exts.khr_vulkan_enable2 = true;
+        exts.ext_hand_tracking = entry.enumerate_extensions()?.ext_hand_tracking;
+        exts.htcx_vive_tracker_interaction = entry.enumerate_extensions()?.htcx_vive_tracker_interaction;
         let instance = entry.create_instance(
             &xr::ApplicationInfo { application_name: app, application_version: 0, engine_name: "void-engine", engine_version: 0, api_version: xr::Version::new(1, 0, 0) },
             &exts,
@@ -291,7 +347,8 @@ impl Xr {
                 textures.push(tex);
             }
 
-            let input = Input::new(&instance, &session)?;
+            let hand_tracking = exts.ext_hand_tracking && instance.supports_hand_tracking(system).unwrap_or(false);
+            let input = Input::new(&instance, &session, hand_tracking, exts.htcx_vive_tracker_interaction)?;
             Ok(Xr {
                 swap: Swap { handle, views, _textures: textures },
                 input,
@@ -349,6 +406,7 @@ impl Xr {
         self.last_time = Some(t);
 
         let hands = self.input.read(&self.session, &self.stage, t)?;
+        let feet = self.input.feet(&self.stage, t);
         let (_, xr_views) = self.session.locate_views(VIEW_TYPE, t, &self.stage)?;
         let eye = |v: &xr::View| EyeView { view_proj: projection(&v.fov) * pose_mat(&v.pose).inverse(), eye: pose_mat(&v.pose).w_axis.truncate() };
         let views = [eye(&xr_views[0]), eye(&xr_views[1])];
@@ -356,7 +414,7 @@ impl Xr {
         head.w_axis = ((views[0].eye + views[1].eye) * 0.5).extend(1.0);
         let image = self.swap.handle.acquire_image()? as usize;
         self.swap.handle.wait_image(xr::Duration::INFINITE)?;
-        Ok(Step::Render(Frame { views, hands, head, dt, image, state, xr_views }))
+        Ok(Step::Render(Frame { views, hands, head, feet, dt, image, state, xr_views }))
     }
 
     /// Where eye `i` (0 left, 1 right) of this frame is drawn.
@@ -378,6 +436,18 @@ impl Xr {
         Ok(())
     }
 
+    /// A short rumble on one controller (0 left, 1 right): `amplitude` 0..1
+    /// for `secs`. Quietly nothing where the runtime has no haptics.
+    pub fn pulse(&self, hand: usize, amplitude: f32, secs: f32) {
+        let event = xr::HapticVibration::new()
+            .amplitude(amplitude.clamp(0.0, 1.0))
+            .duration(xr::Duration::from_nanos((secs.max(0.0) * 1e9) as i64))
+            .frequency(xr::FREQUENCY_UNSPECIFIED);
+        if let Err(e) = self.input.haptic.apply_feedback(&self.session, self.input.paths[hand.min(1)], &event) {
+            log::warn!("haptic: {e}");
+        }
+    }
+
     /// Ask the runtime to end the session; `begin_frame` returns `Exit` once it has.
     pub fn request_exit(&mut self) {
         if self.session.request_exit().is_err() { self.exit = true; }
@@ -385,16 +455,22 @@ impl Xr {
 }
 
 impl Input {
-    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self, Error> {
+    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>, hand_tracking: bool, vive_trackers: bool) -> Result<Self, Error> {
         let paths = [instance.string_to_path("/user/hand/left")?, instance.string_to_path("/user/hand/right")?];
         let set = instance.create_action_set("main", "Main", 0)?;
         let pose = set.create_action::<xr::Posef>("grip_pose", "Grip pose", &paths)?;
+        let aim = set.create_action::<xr::Posef>("aim_pose", "Aim pose", &paths)?;
         let grip = set.create_action::<f32>("grip", "Grip", &paths)?;
         let trigger = set.create_action::<f32>("trigger", "Trigger", &paths)?;
         let stick = set.create_action::<xr::Vector2f>("stick", "Thumbstick", &paths)?;
         let primary = set.create_action::<bool>("primary", "Primary button", &paths)?;
         let secondary = set.create_action::<bool>("secondary", "Secondary button", &paths)?;
         let stick_click = set.create_action::<bool>("stick_click", "Thumbstick click", &paths)?;
+        let thumb_touch = set.create_action::<bool>("thumb_touch", "Thumb resting", &paths)?;
+        let index_touch = set.create_action::<bool>("index_touch", "Index resting", &paths)?;
+        let pad = set.create_action::<xr::Vector2f>("trackpad", "Trackpad", &paths)?;
+        let pad_touch = set.create_action::<bool>("trackpad_touch", "Thumb on the trackpad", &paths)?;
+        let haptic = set.create_action::<xr::Haptic>("haptic", "Rumble", &paths)?;
 
         // (profile, [(action, path)]) — a profile whose paths a runtime
         // rejects is skipped, not fatal.
@@ -408,33 +484,56 @@ impl Input {
         };
         {
             let gp = both("grip/pose")?;
+            let ap = both("aim/pose")?;
             let sq = both("squeeze/value")?;
             let tr = both("trigger/value")?;
             let ts = both("thumbstick")?;
             let tsc = both("thumbstick/click")?;
+            let hap = [p("/user/hand/left/output/haptic")?, p("/user/hand/right/output/haptic")?];
             let (x, a) = (p("/user/hand/left/input/x/click")?, p("/user/hand/right/input/a/click")?);
             let (y, b) = (p("/user/hand/left/input/y/click")?, p("/user/hand/right/input/b/click")?);
             let mut v = vec![];
             for i in 0..2 {
                 v.push(xr::Binding::new(&pose, gp[i]));
+                v.push(xr::Binding::new(&haptic, hap[i]));
+                v.push(xr::Binding::new(&aim, ap[i]));
                 v.push(xr::Binding::new(&grip, sq[i]));
                 v.push(xr::Binding::new(&trigger, tr[i]));
                 v.push(xr::Binding::new(&stick, ts[i]));
                 v.push(xr::Binding::new(&stick_click, tsc[i]));
             }
             v.extend([xr::Binding::new(&primary, x), xr::Binding::new(&primary, a), xr::Binding::new(&secondary, y), xr::Binding::new(&secondary, b)]);
+            let (tst, trt) = (both("thumbstick/touch")?, both("trigger/touch")?);
+            for i in 0..2 {
+                v.push(xr::Binding::new(&thumb_touch, tst[i]));
+                v.push(xr::Binding::new(&index_touch, trt[i]));
+            }
+            v.extend([
+                xr::Binding::new(&thumb_touch, p("/user/hand/left/input/x/touch")?),
+                xr::Binding::new(&thumb_touch, p("/user/hand/left/input/y/touch")?),
+                xr::Binding::new(&thumb_touch, p("/user/hand/right/input/a/touch")?),
+                xr::Binding::new(&thumb_touch, p("/user/hand/right/input/b/touch")?),
+            ]);
             suggest("/interaction_profiles/oculus/touch_controller", v);
 
             let (a2, b2) = (both("a/click")?, both("b/click")?);
             let mut v = vec![];
             for i in 0..2 {
                 v.push(xr::Binding::new(&pose, gp[i]));
+                v.push(xr::Binding::new(&haptic, hap[i]));
+                v.push(xr::Binding::new(&aim, ap[i]));
                 v.push(xr::Binding::new(&grip, sq[i]));
                 v.push(xr::Binding::new(&trigger, tr[i]));
                 v.push(xr::Binding::new(&stick, ts[i]));
                 v.push(xr::Binding::new(&stick_click, tsc[i]));
                 v.push(xr::Binding::new(&primary, a2[i]));
                 v.push(xr::Binding::new(&secondary, b2[i]));
+                for touch in ["thumbstick/touch", "a/touch", "b/touch", "trackpad/touch"] {
+                    v.push(xr::Binding::new(&thumb_touch, both(touch)?[i]));
+                }
+                v.push(xr::Binding::new(&index_touch, both("trigger/touch")?[i]));
+                v.push(xr::Binding::new(&pad, both("trackpad")?[i]));
+                v.push(xr::Binding::new(&pad_touch, both("trackpad/touch")?[i]));
             }
             suggest("/interaction_profiles/valve/index_controller", v);
 
@@ -442,6 +541,8 @@ impl Input {
             let mut v = vec![];
             for i in 0..2 {
                 v.push(xr::Binding::new(&pose, gp[i]));
+                v.push(xr::Binding::new(&haptic, hap[i]));
+                v.push(xr::Binding::new(&aim, ap[i]));
                 v.push(xr::Binding::new(&grip, sqc[i]));
                 v.push(xr::Binding::new(&trigger, tr[i]));
                 v.push(xr::Binding::new(&stick, pad[i]));
@@ -455,17 +556,70 @@ impl Input {
             let mut v = vec![];
             for i in 0..2 {
                 v.push(xr::Binding::new(&pose, gp[i]));
+                v.push(xr::Binding::new(&haptic, hap[i]));
+                v.push(xr::Binding::new(&aim, ap[i]));
                 v.push(xr::Binding::new(&grip, sel[i]));
                 v.push(xr::Binding::new(&primary, menu[i]));
             }
             suggest("/interaction_profiles/khr/simple_controller", v);
         }
+        // Foot trackers: ankle roles too where the runtime has them (a newer
+        // revision of the extension), else just the feet.
+        let foot = if vive_trackers {
+            let mut made = None;
+            for roles in [&["left_foot", "right_foot", "left_ankle", "right_ankle"][..], &["left_foot", "right_foot"][..]] {
+                let made_with = (|| -> xr::Result<_> {
+                    let rp: Vec<xr::Path> = roles.iter().map(|r| p(&format!("/user/vive_tracker_htcx/role/{r}"))).collect::<xr::Result<_>>()?;
+                    let action = set.create_action::<xr::Posef>(&format!("foot_pose_{}", roles.len()), "Foot tracker pose", &rp)?;
+                    let b: Vec<xr::Binding> = roles.iter().map(|r| p(&format!("/user/vive_tracker_htcx/role/{r}/input/grip/pose")).map(|q| xr::Binding::new(&action, q))).collect::<xr::Result<_>>()?;
+                    instance.suggest_interaction_profile_bindings(p("/interaction_profiles/htc/vive_tracker_htcx")?, &b)?;
+                    Ok((action, rp))
+                })();
+                match made_with {
+                    Ok(m) => { made = Some(m); break; }
+                    Err(e) => log::warn!("foot trackers ({} roles): {e}", roles.len()),
+                }
+            }
+            made
+        } else {
+            None
+        };
         session.attach_action_sets(&[&set])?;
         let spaces = [
             pose.create_space(session.clone(), paths[0], xr::Posef::IDENTITY)?,
             pose.create_space(session.clone(), paths[1], xr::Posef::IDENTITY)?,
         ];
-        Ok(Input { set, grip, trigger, stick, primary, secondary, stick_click, spaces, paths })
+        let aim_spaces = [
+            aim.create_space(session.clone(), paths[0], xr::Posef::IDENTITY)?,
+            aim.create_space(session.clone(), paths[1], xr::Posef::IDENTITY)?,
+        ];
+        let trackers = if hand_tracking {
+            match (session.create_hand_tracker(xr::Hand::LEFT), session.create_hand_tracker(xr::Hand::RIGHT)) {
+                (Ok(l), Ok(r)) => Some([l, r]),
+                (Err(e), _) | (_, Err(e)) => { log::warn!("hand tracking: {e}"); None }
+            }
+        } else {
+            None
+        };
+        log::info!("XR hand tracking: {}", if trackers.is_some() { "on" } else { "off" });
+        let feet = match foot {
+            Some((action, rp)) => match rp.iter().map(|&r| action.create_space(session.clone(), r, xr::Posef::IDENTITY)).collect::<xr::Result<Vec<_>>>() {
+                Ok(spaces) => Some(Feet { spaces }),
+                Err(e) => { log::warn!("foot tracker spaces: {e}"); None }
+            },
+            None => None,
+        };
+        log::info!("XR foot trackers: {}", match &feet { Some(f) if f.spaces.len() == 4 => "feet + ankles", Some(_) => "feet", None => "off" });
+        Ok(Input { set, grip, trigger, stick, primary, secondary, stick_click, thumb_touch, index_touch, pad, pad_touch, haptic, spaces, aim_spaces, paths, trackers, feet })
+    }
+
+    /// Left and right foot trackers (the foot role, else the ankle role).
+    /// Call after [`Input::read`], which syncs the actions.
+    fn feet(&self, stage: &xr::Space, t: xr::Time) -> [Option<Mat4>; 2] {
+        let Some(f) = &self.feet else { return [None; 2] };
+        let ok = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+        let at = |k: usize| f.spaces.get(k).and_then(|s| s.locate(stage, t).ok()).filter(|l| l.location_flags.contains(ok)).map(|l| pose_mat(&l.pose));
+        [at(0).or_else(|| at(2)), at(1).or_else(|| at(3))]
     }
 
     fn read(&self, session: &xr::Session<xr::Vulkan>, stage: &xr::Space, t: xr::Time) -> Result<[Hand; 2], Error> {
@@ -476,6 +630,8 @@ impl Input {
             let loc = self.spaces[i].locate(stage, t)?;
             let ok = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
             h.pose = loc.location_flags.contains(ok).then(|| pose_mat(&loc.pose));
+            let aim = self.aim_spaces[i].locate(stage, t)?;
+            h.aim = aim.location_flags.contains(ok).then(|| pose_mat(&aim.pose));
             h.grip = self.grip.state(session, p)?.current_state;
             h.trigger = self.trigger.state(session, p)?.current_state;
             let s = self.stick.state(session, p)?.current_state;
@@ -483,6 +639,24 @@ impl Input {
             h.primary = self.primary.state(session, p)?.current_state;
             h.secondary = self.secondary.state(session, p)?.current_state;
             h.stick_click = self.stick_click.state(session, p)?.current_state;
+            h.thumb_touch = self.thumb_touch.state(session, p)?.current_state;
+            h.index_touch = self.index_touch.state(session, p)?.current_state;
+            h.pad_touch = self.pad_touch.state(session, p)?.current_state;
+            let s = self.pad.state(session, p)?.current_state;
+            h.pad = Vec2::new(s.x, s.y);
+            if let Some(tr) = &self.trackers {
+                // Only a full set of tracked joints is used; anything less, the
+                // app falls back to the controller inputs.
+                if let Ok(Some(j)) = stage.locate_hand_joints(&tr[i], t) {
+                    let ok = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+                    if j.iter().all(|l| l.location_flags.contains(ok)) {
+                        h.joints = Some(HandJoints {
+                            pose: std::array::from_fn(|k| pose_mat(&j[k].pose)),
+                            radius: std::array::from_fn(|k| j[k].radius),
+                        });
+                    }
+                }
+            }
         }
         Ok(out)
     }

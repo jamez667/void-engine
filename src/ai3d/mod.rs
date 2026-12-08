@@ -37,6 +37,7 @@
 //! mitigation and why smoothing is not built here.
 
 pub mod agent;
+pub mod footprint;
 pub mod jobs;
 pub mod nav;
 pub mod steer;
@@ -59,8 +60,8 @@ pub use steer::{
     WalkTuning3D,
 };
 pub use task::{
-    drive_stacker, grip_height_for_layer, mast_base, CarryPose, Clamp, CrateId, CrateInfo,
-    StackAction, StackState, StackTask, StackTuning, CLAMP_PAD, CLAMP_REACH, GROUND_FOOTPRINT,
+    drive_stacker, grip_height_for_layer, grip_sides, job_waiting, pick_side, side_blockers, release_on_ground, resume_stacker, mast_base, Carry, CarryPose, Clamp, CrateId, CrateInfo,
+    StackAction, StackState, StackTask, StackTuning, Trouble, CLAMP_PAD, CLAMP_REACH, GROUND_FOOTPRINT,
 };
 
 /// Advance one agent by one tick, applying its walk force to `body`.

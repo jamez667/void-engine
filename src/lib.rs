@@ -101,6 +101,13 @@ pub mod time;
 #[cfg(feature = "client")]
 pub mod ui;
 pub mod util;
+/// Blocky voxel volumes: the rock under a heightfield, which can hold a
+/// tunnel where a heightfield cannot.
+///
+/// Not `client`-gated, for the reason [`terrain`] is not: a server has to
+/// know where the rock is as much as a client has to draw it. The drawing
+/// half is `Mesh3D::push_voxel_chunk`, behind `render3d`.
+pub mod voxel;
 pub mod walk;
 pub mod world;
 /// OpenXR session rendering through wgpu (Vulkan) — client-only.
