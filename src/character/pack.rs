@@ -150,13 +150,15 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
         if name.starts_with("Eye ") { flags |= MAT_EYE; }
         let base = m["base"].as_str().map(str::to_string);
         let alpha = m["alpha"].as_str().map(str::to_string);
+        // Gain on the opacity map (Blender's BrowAlphaBoost x4), clamped to 1.
+        let alpha_scale = m["alpha_scale"].as_f64().unwrap_or(1.0) as f32;
         // Packed metal/rough/AO maps reach the exporter's normal rule too.
         let normal = m["normal"].as_str().filter(|p| !p.contains("_MRO")).map(str::to_string);
         let col: Vec<f32> = m["color"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
         let mut color = [col[0], col[1], col[2], 1.0];
         let base_tex = if base.is_some() || alpha.is_some() {
             if base.is_some() { color = [1.0; 4]; }
-            let key = format!("{:?}|{:?}|{budget}", base, alpha);
+            let key = format!("{:?}|{:?}x{alpha_scale}|{budget}", base, alpha);
             let (b, a) = (base.clone(), alpha.clone());
             get_tex(&mut c, key, &|| {
                 let mut img = match &b {
@@ -167,7 +169,7 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
                     let am = load_rgba(ap, budget)?;
                     if b.is_none() { img = image::RgbaImage::from_pixel(am.width(), am.height(), image::Rgba([255, 255, 255, 255])); }
                     let am = image::imageops::resize(&am, img.width(), img.height(), image::imageops::FilterType::Triangle);
-                    for (p, q) in img.pixels_mut().zip(am.pixels()) { p[3] = q[0]; }
+                    for (p, q) in img.pixels_mut().zip(am.pixels()) { p[3] = (q[0] as f32 * alpha_scale).round().min(255.0) as u8; }
                 }
                 // An eye's own alpha is its iris mask (CharacterGpu::set_iris).
                 Ok(encode(img, TexFormat::Bc7Srgb, a.is_some() || cutout || flags & MAT_EYE != 0, cutout))
