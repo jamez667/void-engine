@@ -221,6 +221,7 @@ opt-level = 3
 naga = { version = "22", features = ["wgsl-in"] }
 pollster = "0.4"
 bytemuck = "1"
+bcdec_rs = "0.2"   # examples/vchar_repad.rs: decodes a packed texture's top level
 
 # Hot-path regression guards. `harness = false` because these are budget
 # assertions with a plain main(), not libtest micro-benchmarks; the same
@@ -303,4 +304,9 @@ required-features = ["render3d"]
 # Blender export dir -> .vchar (texture resize, mips, BC7/BC5 encode).
 [[example]]
 name = "vchar_pack"
+required-features = ["character-pack"]
+
+# Pad an already packed .vchar's UV islands (pack::repad) without re-exporting it.
+[[example]]
+name = "vchar_repad"
 required-features = ["character-pack"]

@@ -64,23 +64,125 @@ fn mip_chain(img: image::RgbaImage, cutout: bool) -> Vec<image::RgbaImage> {
     out
 }
 
+/// One triangle's UVs, tile-local, v down (texel space once scaled by the image size).
+pub type UvTri = [[f32; 2]; 3];
+
+/// Fills every texel outside `tris`' UV islands with the colour of the island nearest it
+/// (pull-push), so mips never average an island's edge with the gutter around it. Left to
+/// itself a dark gutter shows as a thin dark line along every UV seam (a skin's neck, shoulders
+/// and hips) as soon as she's drawn small enough to sample a lower mip.
+fn pad_islands(img: &mut image::RgbaImage, tris: &[UvTri]) {
+    let (w, h) = img.dimensions();
+    let (wf, hf) = (w as f32, h as f32);
+    let mut inside = vec![false; (w * h) as usize];
+    for t in tris {
+        let p = t.map(|[u, v]| [u * wf, v * hf]);
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if area.abs() < 1e-12 { continue; }
+        let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
+        let x1 = (p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().max(0.0) as u32).min(w);
+        let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
+        let y1 = (p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().max(0.0) as u32).min(h);
+        // Conservative: a texel the triangle overlaps at all, not just one whose centre it covers,
+        // since an island's edge texels hold its colour too. Each edge's value at the texel's
+        // centre, plus the most it rises across the texel's square, must be positive.
+        let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| {
+            ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) * area.signum() + 0.5 * ((b[0] - a[0]).abs() + (b[1] - a[1]).abs())
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if edge(p[0], p[1], cx, cy) > 0.0 && edge(p[1], p[2], cx, cy) > 0.0 && edge(p[2], p[0], cx, cy) > 0.0 {
+                    inside[(y * w + x) as usize] = true;
+                }
+            }
+        }
+    }
+    let keep = inside;
+    if !keep.contains(&false) || !keep.contains(&true) { return; }
+
+    // Pull: a pyramid of (weighted colour sum, weight), the kept texels at weight 1.
+    let mut levels: Vec<(u32, u32, Vec<[f32; 4]>, Vec<f32>)> = Vec::new();
+    let mut col = Vec::with_capacity((w * h) as usize);
+    for (p, &k) in img.pixels().zip(&keep) {
+        let s = if k { 1.0 } else { 0.0 };
+        col.push([p[0] as f32 * s, p[1] as f32 * s, p[2] as f32 * s, p[3] as f32 * s]);
+    }
+    levels.push((w, h, col, keep.iter().map(|&k| if k { 1.0 } else { 0.0 }).collect()));
+    while { let l = levels.last().unwrap(); l.0 > 1 || l.1 > 1 } {
+        let (lw, lh, lc, lwt) = levels.last().unwrap();
+        let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+        let (mut nc, mut nwt) = (vec![[0.0f32; 4]; (nw * nh) as usize], vec![0.0f32; (nw * nh) as usize]);
+        for y in 0..*lh {
+            for x in 0..*lw {
+                let (i, j) = ((y * lw + x) as usize, ((y / 2).min(nh - 1) * nw + (x / 2).min(nw - 1)) as usize);
+                for c in 0..4 { nc[j][c] += lc[i][c]; }
+                nwt[j] += lwt[i];
+            }
+        }
+        levels.push((nw, nh, nc, nwt));
+    }
+    // Push: each empty texel takes its parent's average, coarse to fine.
+    for l in (0..levels.len() - 1).rev() {
+        let (upper, lower) = levels.split_at_mut(l + 1);
+        let (lw, lh, lc, lwt) = &mut upper[l];
+        let (pw, ph, pc, pwt) = &lower[0];
+        for y in 0..*lh {
+            for x in 0..*lw {
+                let i = (y * *lw + x) as usize;
+                if lwt[i] > 0.0 { continue; }
+                let j = ((y / 2).min(ph - 1) * pw + (x / 2).min(pw - 1)) as usize;
+                for c in 0..4 { lc[i][c] = pc[j][c] / pwt[j]; }
+                lwt[i] = 1.0;
+            }
+        }
+    }
+    let (_, _, c0, _) = &levels[0];
+    for ((p, &k), c) in img.pixels_mut().zip(&keep).zip(c0) {
+        if !k { *p = image::Rgba(c.map(|v| v.round().clamp(0.0, 255.0) as u8)); }
+    }
+}
+
+fn compress(m: &image::RgbaImage, format: TexFormat, alpha: bool) -> Vec<u8> {
+    match format {
+        TexFormat::Bc7Srgb => {
+            let settings = if alpha { intel_tex_2::bc7::alpha_basic_settings() } else { intel_tex_2::bc7::opaque_basic_settings() };
+            intel_tex_2::bc7::compress_blocks(&settings, &intel_tex_2::RgbaSurface { data: m, width: m.width(), height: m.height(), stride: m.width() * 4 })
+        }
+        TexFormat::Bc5 => {
+            let rg: Vec<u8> = m.pixels().flat_map(|p| [p[0], p[1]]).collect();
+            intel_tex_2::bc5::compress_blocks(&intel_tex_2::RgSurface { data: &rg, width: m.width(), height: m.height(), stride: m.width() * 2 })
+        }
+    }
+}
+
 fn encode(img: image::RgbaImage, format: TexFormat, alpha: bool, cutout: bool) -> Texture {
     let (width, height) = img.dimensions();
-    let settings = if alpha { intel_tex_2::bc7::alpha_basic_settings() } else { intel_tex_2::bc7::opaque_basic_settings() };
-    let mips = mip_chain(img, cutout)
-        .into_iter()
-        .map(|m| match format {
-            TexFormat::Bc7Srgb => intel_tex_2::bc7::compress_blocks(
-                &settings,
-                &intel_tex_2::RgbaSurface { data: &m, width: m.width(), height: m.height(), stride: m.width() * 4 },
-            ),
-            TexFormat::Bc5 => {
-                let rg: Vec<u8> = m.pixels().flat_map(|p| [p[0], p[1]]).collect();
-                intel_tex_2::bc5::compress_blocks(&intel_tex_2::RgSurface { data: &rg, width: m.width(), height: m.height(), stride: m.width() * 2 })
-            }
-        })
-        .collect();
+    let mips = mip_chain(img, cutout).iter().map(|m| compress(m, format, alpha)).collect();
     Texture { format, width, height, mips }
+}
+
+/// The UV triangles of every submesh whose material samples texture `tex` (as its base or
+/// normal map), from an already packed character.
+pub fn islands(c: &VChar, tex: i32) -> Vec<UvTri> {
+    let uv = |i: u32| { let v = c.vertices[i as usize].uv; [v[0] as f32 / 65535.0, v[1] as f32 / 65535.0] };
+    c.submeshes.iter()
+        .filter(|s| { let m = &c.materials[s.material as usize]; m.base_tex == tex || m.normal_tex == tex })
+        .flat_map(|s| c.indices[s.first as usize..(s.first + s.count) as usize].chunks(3).map(|t| [uv(t[0]), uv(t[1]), uv(t[2])]))
+        .collect()
+}
+
+/// For a character packed before `pad_islands`: rebuilds `tex`'s mips below the top level from
+/// `top` (that level, decoded) padded round `tris`' islands. The top level itself stays as it
+/// was, so the only change is to what a smaller drawing of her samples.
+pub fn repad(tex: &mut Texture, mut top: image::RgbaImage, tris: &[UvTri]) {
+    // BC7's opaque mode decodes to alpha 254, not 255: only a real alpha channel counts.
+    let alpha = top.pixels().any(|p| p[3] < 250);
+    pad_islands(&mut top, tris);
+    let chain = mip_chain(top, false);
+    for (l, m) in chain.iter().enumerate().skip(1).take(tex.mips.len().saturating_sub(1)) {
+        tex.mips[l] = compress(m, tex.format, alpha);
+    }
 }
 
 fn load_rgba(path: &str, budget: u32) -> std::io::Result<image::RgbaImage> {
@@ -130,6 +232,27 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
         });
     }
 
+    // Each material's UV triangles, tile-local like the packed UVs, for `pad_islands`.
+    let mut mat_tris: HashMap<u32, Vec<UvTri>> = HashMap::new();
+    for s in &c.submeshes {
+        let tris = mat_tris.entry(s.material).or_default();
+        for t in c.indices[s.first as usize..(s.first + s.count) as usize].chunks(3) {
+            tris.push([0, 1, 2].map(|k| {
+                let i = t[k] as usize;
+                let (tu, tv) = tile[i].unwrap_or((0.0, 0.0));
+                [uv[i * 2] - tu, uv[i * 2 + 1] - tv]
+            }));
+        }
+    }
+    let mats = man["materials"].as_array().unwrap();
+    // Every triangle of every material whose `field` map is `path`: one texture's islands.
+    let islands = |field: &str, path: &str| -> Vec<UvTri> {
+        mats.iter().enumerate()
+            .filter(|(_, m)| m[field].as_str() == Some(path))
+            .flat_map(|(i, _)| mat_tris.get(&(i as u32)).into_iter().flatten().copied())
+            .collect()
+    };
+
     // Materials + deduplicated textures.
     let mut tex_ids: HashMap<String, i32> = HashMap::new();
     let mut get_tex = |c: &mut VChar, key: String, make: &dyn Fn() -> std::io::Result<Texture>| -> std::io::Result<i32> {
@@ -141,7 +264,7 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
         tex_ids.insert(key, id);
         Ok(id)
     };
-    for m in man["materials"].as_array().unwrap() {
+    for m in mats {
         let name = m["name"].as_str().unwrap_or("").to_string();
         let budget = ((m["budget"].as_u64().unwrap_or(1024) as f32 * budget_scale) as u32).max(64);
         let cutout = m["mode"].as_str() == Some("cutout");
@@ -171,6 +294,8 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
                     let am = image::imageops::resize(&am, img.width(), img.height(), image::imageops::FilterType::Triangle);
                     for (p, q) in img.pixels_mut().zip(am.pixels()) { p[3] = (q[0] as f32 * alpha_scale).round().min(255.0) as u8; }
                 }
+                // Opaque maps only: a cutout's or eye's alpha is its shape, which padding would fill in.
+                if let (Some(p), None, false, 0) = (&b, &a, cutout, flags & MAT_EYE) { pad_islands(&mut img, &islands("base", p)); }
                 // An eye's own alpha is its iris mask (CharacterGpu::set_iris).
                 Ok(encode(img, TexFormat::Bc7Srgb, a.is_some() || cutout || flags & MAT_EYE != 0, cutout))
             })?
@@ -179,7 +304,11 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
             Some(p) => {
                 let p = p.clone();
                 let nb = (budget / 2).max(256);
-                get_tex(&mut c, format!("n|{p}|{nb}"), &|| Ok(encode(load_rgba(&p, nb)?, TexFormat::Bc5, false, false)))?
+                get_tex(&mut c, format!("n|{p}|{nb}"), &|| {
+                    let mut img = load_rgba(&p, nb)?;
+                    pad_islands(&mut img, &islands("normal", &p));
+                    Ok(encode(img, TexFormat::Bc5, false, false))
+                })?
             }
             None => -1,
         };
@@ -212,6 +341,16 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A red island on a black gutter: the gutter takes the island's colour, so no mip darkens its edge.
+    #[test]
+    fn pad_islands_fills_gutter() {
+        let mut img = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba(if (16..32).contains(&x) && (16..32).contains(&y) { [200, 0, 0, 255] } else { [0, 0, 0, 255] }));
+        let (a, b) = (16.0 / 64.0, 32.0 / 64.0);
+        pad_islands(&mut img, &[[[a, a], [b, a], [b, b]], [[a, a], [b, b], [a, b]]]);
+        assert!(img.pixels().all(|p| p[0] == 200 && p[1] == 0), "gutter left unfilled");
+        for m in mip_chain(img, false) { assert!(m.pixels().all(|p| p[0] == 200), "mip {}x{} darkened", m.width(), m.height()); }
+    }
 
     /// One-texel strands every 4 texels: plain mips average them under the cutoff and lose them.
     #[test]
