@@ -4,6 +4,7 @@
 
 pub mod format;
 pub mod gpu;
+pub mod hair_sim;
 #[cfg(feature = "character-pack")]
 pub mod pack;
 pub mod skeleton;
