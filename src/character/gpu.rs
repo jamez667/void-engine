@@ -52,6 +52,8 @@ struct SceneU {
     sky: [f32; 4],
     ground: [f32; 4],
     params: [f32; 4],
+    /// x display LUT on, y cutout softness, z environment reflection (see [`Lighting`]).
+    look: [f32; 4],
 }
 
 /// Presses after the scene block (see [`CharacterGpu::set_dents`]): six per
@@ -91,6 +93,19 @@ pub struct Lighting {
     pub sky: Vec3,
     pub ground: Vec3,
     pub exposure: f32,
+    /// Map the lit colour through the display LUT ([`CharacterGpu::set_display_lut`],
+    /// e.g. Blender's AgX view) instead of the built-in ACES curve. Off by
+    /// default; the LUT starts black, so only turn it on once one is set.
+    pub display_lut: bool,
+    /// How soft cutout (hair) edges are, 0..1: 0 sharpens the mask's edge
+    /// to a crisp line (the default), 1 fades it over about five times as
+    /// many pixels, closer to how Blender's hashed transparency draws thin
+    /// strands.
+    pub cutout_soft: f32,
+    /// How much of the sky/ground every surface reflects (with Fresnel),
+    /// 0..1: 0 is off (the default), 1 a plain dielectric's worth, as under
+    /// Blender's uniform world light.
+    pub env_spec: f32,
 }
 
 impl Default for Lighting {
@@ -103,6 +118,9 @@ impl Default for Lighting {
             sky: Vec3::new(0.30, 0.32, 0.36),
             ground: Vec3::new(0.14, 0.12, 0.10),
             exposure: 1.0,
+            display_lut: false,
+            cutout_soft: 0.0,
+            env_spec: 0.0,
         }
     }
 }
@@ -144,11 +162,20 @@ pub struct CharacterGpu {
     /// Her depth-only pass into the shadow map (no shadow map bound).
     shadow_bg: wgpu::BindGroup,
     shadow_pipe: wgpu::RenderPipeline,
+    /// The display LUT ([`CharacterGpu::set_display_lut`]).
+    lut: wgpu::Texture,
     pos_bytes: u64,
     pub samples: u32,
     /// Bytes this character holds on the GPU (buffers + textures).
     pub gpu_bytes: u64,
 }
+
+/// Texels per side of the display LUT ([`CharacterGpu::set_display_lut`]).
+pub const LUT_SIZE: u32 = 33;
+/// The display LUT's input range, log2 of the exposed linear colour per
+/// channel: texel `i` along an axis is input `2^(LUT_LO + i / (LUT_SIZE - 1) * (LUT_HI - LUT_LO))`.
+pub const LUT_LO: f32 = -10.0;
+pub const LUT_HI: f32 = 6.5;
 
 fn tex_format(f: TexFormat) -> wgpu::TextureFormat {
     match f { TexFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb, TexFormat::Bc5 => wgpu::TextureFormat::Bc5RgUnorm }
@@ -238,6 +265,18 @@ impl CharacterGpu {
             anisotropy_clamp: 8, ..Default::default()
         });
 
+        let lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("char display lut"),
+            size: wgpu::Extent3d { width: LUT_SIZE, height: LUT_SIZE, depth_or_array_layers: LUT_SIZE },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        gpu_bytes += (LUT_SIZE * LUT_SIZE * LUT_SIZE * 4) as u64;
+        let lut_smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("char display lut"),
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+        });
+
         // Layouts.
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("char frame"),
@@ -248,6 +287,8 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
         // The shadow pass can't bind the map it's drawing into.
@@ -285,6 +326,8 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&lut.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut_smp) },
             ],
         });
         let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
@@ -383,7 +426,7 @@ impl CharacterGpu {
         CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
             mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false,
-            submeshes: c.submeshes.clone(), opaque, cutout, lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            submeshes: c.submeshes.clone(), opaque, cutout, lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, lut, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 
@@ -398,12 +441,27 @@ impl CharacterGpu {
             fill_dir: v4(light.fill_dir, 0.0), fill_col: v4(light.fill_col, 0.0),
             sky: v4(light.sky, 0.0), ground: v4(light.ground, 0.0),
             params: [light.exposure, if self.samples > 1 { 1.0 } else { 0.0 }, 0.0, 0.0],
+            look: [if light.display_lut { 1.0 } else { 0.0 }, light.cutout_soft.clamp(0.0, 1.0), light.env_spec.max(0.0), 0.0],
         };
         queue.write_buffer(&self.scene, 0, bytemuck::bytes_of(&s));
         for (i, (vp, eye)) in views.iter().take(MAX_VIEWS as usize).enumerate() {
             let c = CamU { view_proj: vp.to_cols_array(), eye: v4(*eye, 1.0) };
             queue.write_buffer(&self.cam, i as u64 * CAM_STRIDE, bytemuck::bytes_of(&c));
         }
+    }
+
+    /// Set the display LUT [`Lighting::display_lut`] maps through: `LUT_SIZE`^3
+    /// RGBA8 texels, red fastest then green then blue, each the sRGB-encoded
+    /// display colour for the inputs [`LUT_LO`]/[`LUT_HI`] describe. Kept until set again.
+    pub fn set_display_lut(&self, queue: &wgpu::Queue, rgba: &[u8]) {
+        let n = LUT_SIZE;
+        assert_eq!(rgba.len(), (n * n * n * 4) as usize, "display LUT must be {n}^3 RGBA8");
+        queue.write_texture(
+            wgpu::ImageCopyTexture { texture: &self.lut, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
+            wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+        );
     }
 
     /// Recolour the irises of every eye material: the iris (where the base

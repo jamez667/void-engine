@@ -15,6 +15,7 @@ struct Scene {
     sky: vec4<f32>,
     ground: vec4<f32>,
     params: vec4<f32>,     // x exposure, y alpha-to-coverage on
+    look: vec4<f32>,       // x display LUT on, y cutout softness, z environment reflection (Lighting)
     // Presses on her (fingertips, his thighs), three each: xyz centre (world),
     // w radius; xyz her outward normal, w width (0: a fingertip's); x how far
     // it sinks into her skin (what bulges out around it).
@@ -47,6 +48,8 @@ struct Material {
 @group(0) @binding(3) var<uniform> lights: Lights;
 @group(0) @binding(4) var shadow_map: texture_depth_2d;
 @group(0) @binding(5) var shadow_smp: sampler_comparison;
+@group(0) @binding(6) var display_lut: texture_3d<f32>;
+@group(0) @binding(7) var lut_smp: sampler;
 
 @group(1) @binding(0) var t_base: texture_2d<f32>;
 @group(1) @binding(1) var t_nrm: texture_2d<f32>;
@@ -193,6 +196,20 @@ fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, ts: vec2<f32>) -> vec3<f32
     return normalize(t * invmax * ts.x - b * invmax * ts.y + n * z);
 }
 
+// gpu.rs's LUT_SIZE / LUT_LO / LUT_HI.
+const LUT_SIZE: f32 = 33.0;
+const LUT_LO: f32 = -10.0;
+const LUT_HI: f32 = 6.5;
+
+// Exposed linear colour through the display LUT (CharacterGpu::set_display_lut),
+// back to linear for the sRGB target (the LUT texture is sRGB, so sampling
+// it already decodes).
+fn display(x: vec3<f32>) -> vec3<f32> {
+    let e = clamp((log2(max(x, vec3<f32>(exp2(LUT_LO)))) - LUT_LO) / (LUT_HI - LUT_LO), vec3<f32>(0.0), vec3<f32>(1.0));
+    let uvw = e * ((LUT_SIZE - 1.0) / LUT_SIZE) + 0.5 / LUT_SIZE;
+    return textureSampleLevel(display_lut, lut_smp, uvw, 0.0).rgb;
+}
+
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -233,7 +250,11 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     if ((flags & CUTOUT) != 0u) {
         if (scene.params.y > 0.5) {
             // Alpha to coverage: sharpen so edges stay crisp at 4x MSAA.
-            alpha = clamp((alpha - 0.4) / max(fwidth(alpha), 1e-4) + 0.5, 0.0, 1.0);
+            // scene.look.y (Lighting::cutout_soft) widens that edge to a
+            // few pixels' fade (rather than using the raw alpha, which at 4
+            // samples comes out as a see-through screen-door dither).
+            let width = max(fwidth(alpha), 1e-4) * (1.0 + 4.0 * scene.look.y);
+            alpha = clamp((alpha - 0.4) / width + 0.5, 0.0, 1.0);
         } else if (alpha < 0.5) {
             discard;
         }
@@ -265,8 +286,16 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     if (lights.info.x > 0.0) { c += pts * POINT_GAIN * shadow_at(i.world, normalize(i.normal) * select(-1.0, 1.0, front)); }
     let hemi = mix(scene.ground.rgb, scene.sky.rgb, n.y * 0.5 + 0.5);
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.25;
-    let lit = albedo * (c + hemi) + scene.sky.rgb * rim * albedo;
+    var lit = albedo * (c + hemi) + scene.sky.rgb * rim * albedo;
+    // scene.look.z (Lighting::env_spec): the sky/ground reflected with a
+    // dielectric's Fresnel, as a uniform world lights everything in
+    // Blender: what gives her hair its sheen there.
+    let r = reflect(-v, n);
+    let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    lit += mix(scene.ground.rgb, scene.sky.rgb, r.y * 0.5 + 0.5) * fres * scene.look.z;
     var o: FOut;
-    o.color = vec4<f32>(aces(lit * scene.params.x), alpha);
+    var rgb = aces(lit * scene.params.x);
+    if (scene.look.x > 0.5) { rgb = display(lit * scene.params.x); }
+    o.color = vec4<f32>(rgb, alpha);
     return o;
 }
