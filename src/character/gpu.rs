@@ -80,7 +80,7 @@ pub struct Dent {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4] }
+struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4], thin: [f32; 4] }
 
 /// Lights for the one figure. Defaults: warm key from front-left-above,
 /// cool fill from the right, soft sky.
@@ -97,10 +97,11 @@ pub struct Lighting {
     /// e.g. Blender's AgX view) instead of the built-in ACES curve. Off by
     /// default; the LUT starts black, so only turn it on once one is set.
     pub display_lut: bool,
-    /// How soft cutout (hair) edges are, 0..1: 0 sharpens the mask's edge
-    /// to a crisp line (the default), 1 fades it over about five times as
-    /// many pixels, closer to how Blender's hashed transparency draws thin
-    /// strands.
+    /// How soft cutout (hair) edges are, 0..1: 0 draws the mask as a crisp
+    /// cutout at alpha 0.4 (the default); above 0 a second, blended pass
+    /// fades in the fringe below that with the mask's own alpha, as
+    /// Blender's hashed transparency averages thin strands; above 0.5 the
+    /// solid cutout starts higher too (up to 0.65 at 1), more see-through.
     pub cutout_soft: f32,
     /// How much of the sky/ground every surface reflects (with Fresnel),
     /// 0..1: 0 is off (the default), 1 a plain dielectric's worth, as under
@@ -155,6 +156,10 @@ pub struct CharacterGpu {
     submeshes: Vec<Submesh>,
     opaque: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
+    /// Cutouts' blended fringe ([`Lighting::cutout_soft`]).
+    soft: wgpu::RenderPipeline,
+    /// Whether the last [`CharacterGpu::upload`] asked for `soft`.
+    soft_on: std::sync::atomic::AtomicBool,
     /// Point lights + the shadow map's matrix (`LightsU`).
     lights: wgpu::Buffer,
     shadow_view: wgpu::TextureView,
@@ -333,7 +338,7 @@ impl CharacterGpu {
         let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
-                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4] }),
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4] }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
             let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
@@ -351,7 +356,7 @@ impl CharacterGpu {
         let plain = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat plain"),
-                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4] }),
+                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4] }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -388,6 +393,21 @@ impl CharacterGpu {
         });
         let opaque = make(false);
         let cutout = make(true);
+        // Premultiplied over what's there, testing depth but not writing it.
+        let soft = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char cutout soft"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: "fs_soft", compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: color, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
         let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("char shadow"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
@@ -426,7 +446,7 @@ impl CharacterGpu {
         CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
             mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false,
-            submeshes: c.submeshes.clone(), opaque, cutout, lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, lut, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            submeshes: c.submeshes.clone(), opaque, cutout, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, lut, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 
@@ -444,6 +464,7 @@ impl CharacterGpu {
             look: [if light.display_lut { 1.0 } else { 0.0 }, light.cutout_soft.clamp(0.0, 1.0), light.env_spec.max(0.0), 0.0],
         };
         queue.write_buffer(&self.scene, 0, bytemuck::bytes_of(&s));
+        self.soft_on.store(light.cutout_soft > 0.0, std::sync::atomic::Ordering::Relaxed);
         for (i, (vp, eye)) in views.iter().take(MAX_VIEWS as usize).enumerate() {
             let c = CamU { view_proj: vp.to_cols_array(), eye: v4(*eye, 1.0) };
             queue.write_buffer(&self.cam, i as u64 * CAM_STRIDE, bytemuck::bytes_of(&c));
@@ -472,6 +493,22 @@ impl CharacterGpu {
         let at = std::mem::offset_of!(MatU, iris) as u64;
         for (u, (_, flags)) in self.mat_bufs.iter().zip(&self.mats) {
             if flags & MAT_EYE != 0 { queue.write_buffer(u, at, bytemuck::bytes_of(&iris)); }
+        }
+    }
+
+    /// Make every material whose name `matches` a thin wall, as DAZ's hair
+    /// shader in Blender (its "DAZ Thin Wall" group): `weight` of the
+    /// surface (0 = none, the default) is a clear sheet of index `ior` and
+    /// `roughness`, glossy where Fresnel reflects and letting through the
+    /// rest. On hair that's the ashy sheen over its colour. `open` (0..1) is
+    /// how much of that reflection sees the room rather than more of the
+    /// same hair (what Blender's ray tracing finds): 1 a lone sheet, lower
+    /// for a thick head of hair. Kept until set again.
+    pub fn set_thin_wall(&self, queue: &wgpu::Queue, matches: impl Fn(&str) -> bool, weight: f32, ior: f32, roughness: f32, open: f32) {
+        let at = std::mem::offset_of!(MatU, thin) as u64;
+        let t = [weight.clamp(0.0, 1.0), ior.max(1.0001), roughness.clamp(0.0, 1.0), open.clamp(0.0, 1.0)];
+        for (u, name) in self.mat_bufs.iter().zip(&self.mat_names) {
+            if matches(name) { queue.write_buffer(u, at, bytemuck::bytes_of(&t)); }
         }
     }
 
@@ -589,6 +626,16 @@ impl CharacterGpu {
                 let r = (self.rigid.get(m) == Some(&true)) as u32;
                 pass.draw_indexed(s.first..s.first + s.count, 0, r..r + 1);
             }
+        }
+        if !self.soft_on.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        pass.set_pipeline(&self.soft);
+        for s in &self.submeshes {
+            let m = s.material as usize;
+            let (bg, flags) = &self.mats[m];
+            if flags & MAT_CUTOUT == 0 || self.hidden.get(m) == Some(&true) { continue; }
+            pass.set_bind_group(1, bg, &[]);
+            let r = (self.rigid.get(m) == Some(&true)) as u32;
+            pass.draw_indexed(s.first..s.first + s.count, 0, r..r + 1);
         }
     }
 }

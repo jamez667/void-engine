@@ -40,6 +40,7 @@ struct Material {
     color: vec4<f32>,
     flags: vec4<u32>,      // x flags bits
     iris: vec4<f32>,       // eyes: rgb hue for the iris (base alpha), w how much
+    thin: vec4<f32>,       // thin-wall gloss: x weight (0 none), y IOR, z roughness, w open (CharacterGpu::set_thin_wall)
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera;
@@ -231,12 +232,75 @@ fn light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, col: vec3<f32>, skin: bool, g
     return col * diff + col * spec;
 }
 
+// Blender's fresnel_dielectric_cos: unpolarised reflectance into a medium
+// `eta` times as dense; 1 past the critical angle (total internal reflection).
+fn fresnel_dielectric(cosi: f32, eta: f32) -> f32 {
+    let c = abs(cosi);
+    var g = eta * eta - 1.0 + c * c;
+    if (g <= 0.0) { return 1.0; }
+    g = sqrt(g);
+    let a = (g - c) / (g + c);
+    let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b);
+}
+
+// The light arriving from around `d`: what a surface facing `d` gathers from
+// the key, fill and sky/ground. A broad glossy lobe's reflection of them, as
+// a glossy surface reflects Blender's uniform world.
+fn gathered(d: vec3<f32>) -> vec3<f32> {
+    return scene.key_col.rgb * max(dot(d, normalize(scene.key_dir.xyz)), 0.0)
+        + scene.fill_col.rgb * max(dot(d, normalize(scene.fill_dir.xyz)), 0.0)
+        + mix(scene.ground.rgb, scene.sky.rgb, d.y * 0.5 + 0.5);
+}
+
 struct FOut {
     @location(0) color: vec4<f32>,
 };
 
+// Cutout alpha at or above this (raised by Lighting::cutout_soft) is drawn
+// solid by the cutout pass; below it is left to fs_soft's blended pass.
+fn cut_at() -> f32 { return 0.4 + 0.5 * max(scene.look.y - 0.5, 0.0); }
+
 @fragment
 fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    let s = shade(i, front);
+    var alpha = s.a;
+    let flags = mat.flags.x;
+    if ((flags & CUTOUT) != 0u) {
+        if (scene.params.y > 0.5) {
+            // Alpha to coverage, sharpened so edges stay crisp at 4x MSAA
+            // (the raw alpha at 4 samples comes out as a see-through
+            // screen-door dither). The soft fringe below cut_at() is
+            // fs_soft's, when Lighting::cutout_soft is on.
+            let width = max(fwidth(alpha), 1e-4);
+            alpha = clamp((alpha - cut_at()) / width + 0.5, 0.0, 1.0);
+        } else if (alpha < max(cut_at(), 0.5)) {
+            discard;
+        }
+    } else {
+        alpha = 1.0;
+    }
+    var o: FOut;
+    o.color = vec4<f32>(s.rgb, alpha);
+    return o;
+}
+
+// Cutouts' soft fringe (Lighting::cutout_soft), after the cutout pass: the
+// mask's own alpha, blended (premultiplied) without writing depth. The depth
+// test (less, not equal) leaves every sample the cutout pass already
+// covered with this same surface alone, so only the fringe it left out
+// fades in, as Blender's hashed transparency averages strands.
+@fragment
+fn fs_soft(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    let s = shade(i, front);
+    if (s.a < 0.004) { discard; }
+    var o: FOut;
+    o.color = vec4<f32>(s.rgb * s.a, s.a);
+    return o;
+}
+
+// Lit and tonemapped colour, and the base texture's alpha (as is).
+fn shade(i: VOut, front: bool) -> vec4<f32> {
     let flags = mat.flags.x;
     let base = textureSample(t_base, samp, i.uv) * mat.color;
     var albedo = base.rgb;
@@ -245,21 +309,6 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
         let hue = mat.iris.rgb / max(dot(mat.iris.rgb, luma), 1e-4);
         albedo = mix(albedo, hue * dot(albedo, luma), base.a * mat.iris.w);
-    }
-    var alpha = base.a;
-    if ((flags & CUTOUT) != 0u) {
-        if (scene.params.y > 0.5) {
-            // Alpha to coverage: sharpen so edges stay crisp at 4x MSAA.
-            // scene.look.y (Lighting::cutout_soft) widens that edge to a
-            // few pixels' fade (rather than using the raw alpha, which at 4
-            // samples comes out as a see-through screen-door dither).
-            let width = max(fwidth(alpha), 1e-4) * (1.0 + 4.0 * scene.look.y);
-            alpha = clamp((alpha - 0.4) / width + 0.5, 0.0, 1.0);
-        } else if (alpha < 0.5) {
-            discard;
-        }
-    } else {
-        alpha = 1.0;
     }
     var n = normalize(i.normal);
     if (!front) { n = -n; }
@@ -293,9 +342,27 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     let r = reflect(-v, n);
     let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
     lit += mix(scene.ground.rgb, scene.sky.rgb, r.y * 0.5 + 0.5) * fres * scene.look.z;
-    var o: FOut;
+    // Thin wall (CharacterGpu::set_thin_wall), as DAZ's hair shader in
+    // Blender: `thin.x` of the surface is a clear sheet whose Fresnel
+    // reflection is a white gloss and whose rest lets through what's behind
+    // (more of the same hair, so: this colour). Seen from behind (a hair
+    // card's back) the sheet is the denser side, so past its critical angle
+    // it's all mirror: what makes her hair's ashy sheen. Inside a head of
+    // hair most of that mirror sees more hair (Blender's ray tracing finds
+    // it), not the room: `thin.w` is how much sees the room, more of it
+    // looking up (the crown) and through a strand's thin, see-through tips.
+    if (mat.thin.x > 0.0) {
+        let nf = normalize(mix(n, v, mat.thin.z * mat.thin.z));
+        // Blender's hashed transparency stacks a card's front and back
+        // (and the cards behind) in one pixel; one opaque card here would
+        // be orange from the front and mirror-white from behind, so both
+        // sides' Fresnel are averaged.
+        let c = abs(dot(nf, v));
+        let f = 0.5 * (fresnel_dielectric(c, mat.thin.y) + fresnel_dielectric(c, 1.0 / mat.thin.y)) * mat.thin.x;
+        let open = clamp(mat.thin.w * (0.75 + 0.25 * r.y) + (1.0 - base.a) * (1.0 - mat.thin.w), 0.0, 1.0);
+        lit = lit * (1.0 - f) + mix(lit, gathered(r), open) * f;
+    }
     var rgb = aces(lit * scene.params.x);
     if (scene.look.x > 0.5) { rgb = display(lit * scene.params.x); }
-    o.color = vec4<f32>(rgb, alpha);
-    return o;
+    return vec4<f32>(rgb, base.a);
 }
