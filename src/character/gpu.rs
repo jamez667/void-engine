@@ -85,7 +85,8 @@ pub struct Dent {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4], thin: [f32; 4], surf: [f32; 4] }
 
-/// `MatU::surf` until [`CharacterGpu::set_roughness`]: x roughness, below 0 for the stock gloss.
+/// `MatU::surf` until [`CharacterGpu::set_roughness`]: x roughness, below 0 for the stock gloss;
+/// y 1 when the material has a roughness map (its texel then stands in for x, wherever x is set).
 const SURF_STOCK: [f32; 4] = [-1.0, 0.0, 0.0, 0.0];
 
 /// Lights for the one figure. Defaults: warm key from front-left-above,
@@ -229,16 +230,16 @@ pub const LUT_LO: f32 = -10.0;
 pub const LUT_HI: f32 = 6.5;
 
 fn tex_format(f: TexFormat) -> wgpu::TextureFormat {
-    match f { TexFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb, TexFormat::Bc5 => wgpu::TextureFormat::Bc5RgUnorm }
+    match f { TexFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb, TexFormat::Bc5 => wgpu::TextureFormat::Bc5RgUnorm, TexFormat::Bc4 => wgpu::TextureFormat::Bc4RUnorm }
 }
 
-fn solid(device: &wgpu::Device, queue: &wgpu::Queue, px: [u8; 4], format: wgpu::TextureFormat) -> wgpu::TextureView {
+fn solid(device: &wgpu::Device, queue: &wgpu::Queue, px: &[u8], format: wgpu::TextureFormat) -> wgpu::TextureView {
     let t = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
         label: Some("char solid"),
         size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
         format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-    }, wgpu::util::TextureDataOrder::LayerMajor, &px);
+    }, wgpu::util::TextureDataOrder::LayerMajor, px);
     t.create_view(&Default::default())
 }
 
@@ -302,15 +303,16 @@ impl CharacterGpu {
                 queue.write_texture(
                     wgpu::ImageCopyTexture { texture: &tex, mip_level: l as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     data,
-                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w / 4 * 16), rows_per_image: Some(h / 4) },
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w / 4 * t.format.block_bytes()), rows_per_image: Some(h / 4) },
                     wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 );
                 gpu_bytes += data.len() as u64;
             }
             views.push(tex.create_view(&Default::default()));
         }
-        let white = solid(device, queue, [255; 4], wgpu::TextureFormat::Rgba8UnormSrgb);
-        let flat = solid(device, queue, [128, 128, 255, 255], wgpu::TextureFormat::Rgba8Unorm);
+        let white = solid(device, queue, &[255; 4], wgpu::TextureFormat::Rgba8UnormSrgb);
+        let flat = solid(device, queue, &[128, 128, 255, 255], wgpu::TextureFormat::Rgba8Unorm);
+        let no_rough = solid(device, queue, &[128], wgpu::TextureFormat::R8Unorm);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("char sampler"),
             address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
@@ -372,7 +374,7 @@ impl CharacterGpu {
         let mat_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("char material"),
             entries: &[
-                tex_entry(0), tex_entry(1),
+                tex_entry(0), tex_entry(1), tex_entry(4),
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
@@ -395,7 +397,7 @@ impl CharacterGpu {
         let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
-                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: SURF_STOCK }),
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: [SURF_STOCK[0], if m.rough_tex >= 0 { 1.0 } else { 0.0 }, 0.0, 0.0] }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
             let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
@@ -406,6 +408,7 @@ impl CharacterGpu {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(pick(m.normal_tex, &flat)) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pick(m.rough_tex, &no_rough)) },
                 ],
             });
             ((bg, m.flags), u)
@@ -423,6 +426,7 @@ impl CharacterGpu {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&flat) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&no_rough) },
                 ],
             })
         }).collect();
@@ -604,13 +608,15 @@ impl CharacterGpu {
     /// says each material's by name, `None` to leave it. The rougher, the broader and dimmer its
     /// highlights and the less its edges catch the room, so cotton doesn't take a smooth sheet's
     /// sheen at its silhouette. Below 0 (the default) is the stock gloss. Skin and eyes keep their
-    /// own. Kept until set again.
+    /// own. A material with a roughness map (`Material::rough_tex`) takes its roughness per texel
+    /// from the map instead, but only where this gives it a value: the value itself is then
+    /// ignored, and `None` (or below 0) leaves it the stock gloss. Kept until set again.
     pub fn set_roughness(&self, queue: &wgpu::Queue, roughness: impl Fn(&str) -> Option<f32>) {
         let at = std::mem::offset_of!(MatU, surf) as u64;
         for (u, name) in self.mat_bufs.iter().zip(&self.mat_names) {
             let Some(r) = roughness(name) else { continue };
-            let s = [if r < 0.0 { -1.0 } else { r.min(1.0) }, 0.0, 0.0, 0.0];
-            queue.write_buffer(u, at, bytemuck::bytes_of(&s));
+            // Only x: y says whether it has a roughness map.
+            queue.write_buffer(u, at, bytemuck::bytes_of(&(if r < 0.0 { -1.0f32 } else { r.min(1.0) })));
         }
     }
 

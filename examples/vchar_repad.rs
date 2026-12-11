@@ -22,6 +22,11 @@ fn decode(t: &Texture) -> image::RgbaImage {
             let mut out = [255u8; 64];
             match t.format {
                 TexFormat::Bc7Srgb => bcdec_rs::bc7(block, &mut out, 16),
+                TexFormat::Bc4 => {
+                    let mut r = [0u8; 16];
+                    bcdec_rs::bc4(block, &mut r, 4, false);
+                    for i in 0..16 { out[i * 4..i * 4 + 3].fill(r[i]); out[i * 4 + 3] = 255; }
+                }
                 TexFormat::Bc5 => {
                     let mut rg = [0u8; 32];
                     bcdec_rs::bc5(block, &mut rg, 8, false);

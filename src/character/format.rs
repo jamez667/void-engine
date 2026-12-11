@@ -8,7 +8,8 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"VCHR";
-pub const VERSION: u32 = 1;
+/// 2 added each material's roughness map; version 1 files still load (no map).
+pub const VERSION: u32 = 2;
 
 /// Everything but the position, 20 bytes. Positions live in their own
 /// stream because morphs rewrite them every frame.
@@ -30,11 +31,13 @@ pub const MAT_SKIN: u32 = 2;
 pub const MAT_DOUBLE_SIDED: u32 = 4;
 pub const MAT_EYE: u32 = 8;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Material {
     pub name: String,
     pub base_tex: i32,
     pub normal_tex: i32,
+    /// Per-texel roughness (R of a [`TexFormat::Bc4`] texture), -1 for none.
+    pub rough_tex: i32,
     pub color: [f32; 4],
     pub flags: u32,
 }
@@ -45,6 +48,13 @@ pub enum TexFormat {
     Bc7Srgb = 0,
     /// Two-channel tangent-space normal (XY), Z rebuilt in the shader.
     Bc5 = 1,
+    /// One channel (per-texel roughness), 8 bytes a 4x4 block.
+    Bc4 = 2,
+}
+
+impl TexFormat {
+    /// Bytes of one 4x4 block.
+    pub fn block_bytes(self) -> u32 { if self == TexFormat::Bc4 { 8 } else { 16 } }
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +143,7 @@ impl VChar {
         w32(w, self.materials.len() as u32)?;
         for m in &self.materials {
             wstr(w, &m.name)?;
-            wpod(w, &[m.base_tex, m.normal_tex])?;
+            wpod(w, &[m.base_tex, m.normal_tex, m.rough_tex])?;
             wpod(w, &m.color)?;
             w32(w, m.flags)?;
         }
@@ -166,7 +176,8 @@ impl VChar {
         let mut magic = [0; 4];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC { return Err(bad("not a .vchar")); }
-        if r32(r)? != VERSION { return Err(bad("unsupported .vchar version")); }
+        let version = r32(r)?;
+        if version != 1 && version != VERSION { return Err(bad("unsupported .vchar version")); }
         let mut c = VChar { positions: rpod(r)?, vertices: rpod(r)?, indices: rpod(r)?, ..Default::default() };
         for _ in 0..r32(r)? {
             let s: Vec<u32> = rpod(r)?;
@@ -177,11 +188,11 @@ impl VChar {
             let t: Vec<i32> = rpod(r)?;
             let col: Vec<f32> = rpod(r)?;
             let flags = r32(r)?;
-            c.materials.push(Material { name, base_tex: t[0], normal_tex: t[1], color: [col[0], col[1], col[2], col[3]], flags });
+            c.materials.push(Material { name, base_tex: t[0], normal_tex: t[1], rough_tex: if version >= 2 { t[2] } else { -1 }, color: [col[0], col[1], col[2], col[3]], flags });
         }
         for _ in 0..r32(r)? {
             let h: Vec<u32> = rpod(r)?;
-            let format = if h[0] == 1 { TexFormat::Bc5 } else { TexFormat::Bc7Srgb };
+            let format = match h[0] { 1 => TexFormat::Bc5, 2 => TexFormat::Bc4, _ => TexFormat::Bc7Srgb };
             let n = r32(r)?;
             let mut mips = Vec::with_capacity(n as usize);
             for _ in 0..n { mips.push(rpod::<u8>(r)?); }
@@ -276,8 +287,8 @@ mod tests {
             vertices: vec![PackedVertex { normal: [1, 2], uv: [3, 4], joints: [5, 6, 7, 8], weights: [255, 0, 0, 0] }],
             indices: vec![0, 0, 0],
             submeshes: vec![Submesh { material: 0, first: 0, count: 3 }],
-            materials: vec![Material { name: "m".into(), base_tex: 0, normal_tex: -1, color: [1.0; 4], flags: MAT_SKIN }],
-            textures: vec![Texture { format: TexFormat::Bc5, width: 4, height: 4, mips: vec![vec![9; 16]] }],
+            materials: vec![Material { name: "m".into(), base_tex: 0, normal_tex: -1, rough_tex: 1, color: [1.0; 4], flags: MAT_SKIN }],
+            textures: vec![Texture { format: TexFormat::Bc5, width: 4, height: 4, mips: vec![vec![9; 16]] }, Texture { format: TexFormat::Bc4, width: 4, height: 4, mips: vec![vec![7; 8]] }],
             bones: vec![Bone { name: "hip".into(), parent: -1, rest: [0.5; 16] }],
             morphs: vec![Morph { name: "AA".into(), entries: vec![[0, 1, 2]] }],
             clips: vec![Clip { name: "idle".into(), fps: 30.0, frames: 1, data: vec![0.0; 10] }],
@@ -287,8 +298,24 @@ mod tests {
         let d = VChar::read(&mut buf.as_slice()).unwrap();
         assert_eq!(d.vertices, c.vertices);
         assert_eq!(d.textures[0].format, TexFormat::Bc5);
+        assert_eq!(d.textures[1].format, TexFormat::Bc4);
+        assert_eq!(d.materials[0].rough_tex, 1);
         assert_eq!(d.morphs[0].entries, c.morphs[0].entries);
         assert_eq!(d.clips[0].data.len(), 10);
         assert_eq!(d.bones[0].rest, c.bones[0].rest);
+    }
+
+    #[test]
+    fn reads_version_1() {
+        let c = VChar { materials: vec![Material { name: "m".into(), base_tex: 3, normal_tex: 4, rough_tex: 5, color: [1.0; 4], flags: 0 }], ..Default::default() };
+        let mut buf = Vec::new();
+        c.write(&mut buf).unwrap();
+        // header 8, three empty arrays 12, submesh count 4, material count 4, name 5, then the texture ids' length
+        let at = 8 + 12 + 4 + 4 + 5;
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+        buf.drain(at + 12..at + 16);
+        let d = VChar::read(&mut buf.as_slice()).unwrap();
+        assert_eq!((d.materials[0].base_tex, d.materials[0].normal_tex, d.materials[0].rough_tex), (3, 4, -1));
     }
 }

@@ -149,6 +149,10 @@ fn compress(m: &image::RgbaImage, format: TexFormat, alpha: bool) -> Vec<u8> {
             let settings = if alpha { intel_tex_2::bc7::alpha_basic_settings() } else { intel_tex_2::bc7::opaque_basic_settings() };
             intel_tex_2::bc7::compress_blocks(&settings, &intel_tex_2::RgbaSurface { data: m, width: m.width(), height: m.height(), stride: m.width() * 4 })
         }
+        TexFormat::Bc4 => {
+            let r: Vec<u8> = m.pixels().map(|p| p[0]).collect();
+            intel_tex_2::bc4::compress_blocks(&intel_tex_2::RSurface { data: &r, width: m.width(), height: m.height(), stride: m.width() })
+        }
         TexFormat::Bc5 => {
             let rg: Vec<u8> = m.pixels().flat_map(|p| [p[0], p[1]]).collect();
             intel_tex_2::bc5::compress_blocks(&intel_tex_2::RgSurface { data: &rg, width: m.width(), height: m.height(), stride: m.width() * 2 })
@@ -160,6 +164,53 @@ fn encode(img: image::RgbaImage, format: TexFormat, alpha: bool, cutout: bool) -
     let (width, height) = img.dimensions();
     let mips = mip_chain(img, cutout).iter().map(|m| compress(m, format, alpha)).collect();
     Texture { format, width, height, mips }
+}
+
+/// Where a material's roughness comes from: texel `t` (`channel` of `image`) gives
+/// `clamp(a * t + b)`. As the exporter's `rough.json` (memosy.ai-vr `blender/rough_export.py`)
+/// writes it: `{"image": path, "channel": "r|g|b|a|lum", "srgb": bool, "a": A, "b": B}`.
+pub struct RoughSpec { pub image: String, pub channel: String, pub srgb: bool, pub a: f32, pub b: f32 }
+
+impl RoughSpec {
+    /// None when `v` is no image source (a scalar, or nothing).
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            image: v["image"].as_str()?.to_string(),
+            channel: v["channel"].as_str().unwrap_or("lum").to_string(),
+            srgb: v["srgb"].as_bool().unwrap_or(false),
+            a: v["a"].as_f64().unwrap_or(1.0) as f32,
+            b: v["b"].as_f64().unwrap_or(0.0) as f32,
+        })
+    }
+
+    /// A key for sharing: materials with the same source and size share one texture.
+    pub fn key(&self) -> String { format!("{}|{}|{}|{}|{}", self.image, self.channel, self.srgb, self.a, self.b) }
+}
+
+fn srgb_to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }
+
+/// The roughness (R) map for `spec`: the channel, linearised when sRGB, through `a * t + b`,
+/// then shrunk to at most `budget` on the long side (as `fit`), as a roughness BC4 texture
+/// with every mip.
+pub fn roughness_texture(spec: &RoughSpec, budget: u32) -> std::io::Result<Texture> {
+    let src = image::open(&spec.image).map_err(|e| err(format!("{}: {e}", spec.image)))?.to_rgba8();
+    let pick = |p: &image::Rgba<u8>| -> f32 {
+        let c = |i: usize| p[i] as f32 / 255.0;
+        match spec.channel.as_str() { "r" => c(0), "g" => c(1), "b" => c(2), "a" => c(3), _ => 0.2126 * c(0) + 0.7152 * c(1) + 0.0722 * c(2) }
+    };
+    let mut lut = [0u8; 256];
+    for (i, o) in lut.iter_mut().enumerate() {
+        let t = i as f32 / 255.0;
+        let t = if spec.srgb { srgb_to_linear(t) } else { t };
+        *o = ((spec.a * t + spec.b).clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let gray = image::RgbaImage::from_fn(src.width(), src.height(), |x, y| {
+        let v = lut[(pick(src.get_pixel(x, y)) * 255.0).round() as usize];
+        image::Rgba([v, v, v, 255])
+    });
+    let (w, h) = fit(gray.width(), gray.height(), budget);
+    let gray = if (w, h) == gray.dimensions() { gray } else { image::imageops::resize(&gray, w, h, image::imageops::FilterType::Triangle) };
+    Ok(encode(gray, TexFormat::Bc4, false, false))
 }
 
 /// The UV triangles of every submesh whose material samples texture `tex` (as its base or
@@ -312,7 +363,12 @@ pub fn pack(dir: &Path, budget_scale: f32) -> std::io::Result<VChar> {
             }
             None => -1,
         };
-        c.materials.push(Material { name, base_tex, normal_tex, color, flags });
+        // A roughness map, when the manifest has one (`rough`: a [`RoughSpec`]), sized like the base map.
+        let rough_tex = match RoughSpec::from_json(&m["rough"]) {
+            Some(spec) => get_tex(&mut c, format!("r|{}|{budget}", spec.key()), &|| roughness_texture(&spec, budget))?,
+            None => -1,
+        };
+        c.materials.push(Material { name, base_tex, normal_tex, rough_tex, color, flags });
     }
 
     for b in man["bones"].as_array().unwrap() {

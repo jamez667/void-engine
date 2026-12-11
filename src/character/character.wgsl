@@ -43,7 +43,7 @@ struct Material {
     flags: vec4<u32>,      // x flags bits
     iris: vec4<f32>,       // eyes: rgb hue for the iris (base alpha), w how much
     thin: vec4<f32>,       // thin-wall gloss: x weight (0 none), y IOR, z roughness, w open (CharacterGpu::set_thin_wall)
-    surf: vec4<f32>,       // x roughness, below 0 the stock gloss (CharacterGpu::set_roughness)
+    surf: vec4<f32>,       // x roughness, below 0 the stock gloss (CharacterGpu::set_roughness); y 1 when t_rough is the material's own
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera;
@@ -63,6 +63,7 @@ struct Material {
 @group(1) @binding(1) var t_nrm: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
 @group(1) @binding(3) var<uniform> mat: Material;
+@group(1) @binding(4) var t_rough: texture_2d<f32>;   // per-texel roughness in R (a 1x1 where `surf.y` is 0)
 
 const CUTOUT: u32 = 1u;
 const SKIN: u32 = 2u;
@@ -425,7 +426,11 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     // A roughness of its own (CharacterGpu::set_roughness): Blinn-Phong's exponent for that GGX
     // roughness, its peak scaled as a normalised lobe's from the stock one (24 at 0.06), so the
     // rougher it is the broader and dimmer the highlight. 0.5 is about the stock gloss.
-    let rough = select(-1.0, mat.surf.x, !skin && (flags & EYE) == 0u);
+    // Where it has a map, that map's texel instead of the one value (only for what was given a
+    // roughness at all: not skin, eyes or the hair, which keep theirs).
+    let rmap = textureSample(t_rough, samp, i.uv).r;
+    var rough = select(-1.0, mat.surf.x, !skin && (flags & EYE) == 0u);
+    if (rough >= 0.0 && mat.surf.y > 0.5) { rough = rmap; }
     if (rough >= 0.0) {
         let a = max(rough * rough, 0.02);
         gloss = max(2.0 / (a * a) - 2.0, 1.0);
