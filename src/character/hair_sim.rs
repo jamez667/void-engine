@@ -61,6 +61,14 @@ enum Kind {
     Upright,
     /// A capsule along the skin's longest extent: an upper arm.
     Along,
+    /// A capsule from the neck's foot out to the shoulder joint, as high and
+    /// deep as all her skin around that line, whatever bone carries it: the
+    /// top of a shoulder and the trapezius over it.
+    Ridge,
+    /// A [`Kind::Round`] through all her skin from its bone's joint up to
+    /// the neck's foot, between the shoulder joints: the upper chest and
+    /// back, whatever bone carries that skin.
+    Band,
 }
 /// Her body's colliders: the bone whose skin each is fitted to (with every
 /// bone under it that isn't one of these; an arm's own skin only), carrying
@@ -69,8 +77,8 @@ enum Kind {
 /// not at all: taller, it rose past her shoulders and held hair off her). Each
 /// shoulder also gets a ball (see [`SHOULDER`]).
 const BODY: [(&str, Kind, f32); 10] = [
-    ("head", Kind::Round, 1.0), ("neck", Kind::Upright, 1.6), ("chest-1", Kind::Round, 1.0), ("chest", Kind::Round, 1.3),
-    ("spine-1", Kind::Round, 1.3), ("spine", Kind::Round, 1.3), ("clavicle.L", Kind::Round, 1.0), ("clavicle.R", Kind::Round, 1.0),
+    ("head", Kind::Round, 1.0), ("neck", Kind::Upright, 1.6), ("chest-1", Kind::Band, 1.0), ("chest", Kind::Round, 1.3),
+    ("spine-1", Kind::Round, 1.3), ("spine", Kind::Round, 1.3), ("clavicle.L", Kind::Ridge, 1.0), ("clavicle.R", Kind::Ridge, 1.0),
     ("upper_arm.bend.L", Kind::Along, 1.0), ("upper_arm.bend.R", Kind::Along, 1.0),
 ];
 
@@ -144,9 +152,11 @@ fn fit(pts: &[Vec3], kind: Kind, tall: f32) -> Option<(Vec3, Mat3, f32)> {
     let m = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
     let span = |d: Vec3| {
         let mut t: Vec<f32> = pts.iter().map(|p| (*p - m).dot(d)).collect();
-        (pct(&mut t, 0.05), pct(&mut t, 0.95))
+        // (A band's flat back would fall inside an ellipsoid through most of it: all of it.)
+        let q = if kind == Kind::Band { 0.0 } else { 0.05 };
+        (pct(&mut t, q), pct(&mut t, 1.0 - q))
     };
-    if kind == Kind::Round {
+    if kind == Kind::Round || kind == Kind::Band {
         let mut c = m;
         let mut axes = [Vec3::ZERO; 3];
         for (k, d) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
@@ -177,6 +187,40 @@ fn fit(pts: &[Vec3], kind: Kind, tall: f32) -> Option<(Vec3, Mat3, f32)> {
     Some((c, Mat3::from_cols(ax * r, side * r, ax.cross(side) * r), half))
 }
 
+/// A [`Kind::Ridge`] from `a` (the neck's foot) to `b` (a shoulder joint):
+/// along the middle stretch of the line, how far up, forward and back her
+/// skin first lies from it, and the middle of those along it.
+fn ridge(skin: &[Vec3], a: Vec3, b: Vec3) -> Option<(Vec3, Mat3, f32)> {
+    const BINS: usize = 8;
+    const SLAB: f32 = 0.025;
+    let len = a.distance(b);
+    let ax = (b - a) / len;
+    let fwd = (Vec3::Z - ax * ax.z).normalize();
+    let up = (Vec3::Y - ax * ax.y - fwd * fwd.y).normalize();
+    // Nearest skin above, in front and behind, per stretch of the line.
+    let mut near = [[f32::MAX; 3]; BINS];
+    for p in skin {
+        let d = *p - a;
+        let t = d.dot(ax) / len;
+        if !(0.35..0.95).contains(&t) { continue; }
+        let k = (((t - 0.35) / 0.6) * BINS as f32) as usize;
+        let (h, f) = (d.dot(up), d.dot(fwd));
+        if f.abs() < SLAB && h > 0.0 { near[k][0] = near[k][0].min(h); }
+        if h.abs() < SLAB && f > 0.0 { near[k][1] = near[k][1].min(f); }
+        if h.abs() < SLAB && f < 0.0 { near[k][2] = near[k][2].min(-f); }
+    }
+    let mid = |i: usize| {
+        let mut v: Vec<f32> = near.iter().map(|n| n[i]).filter(|x| *x < 0.2).collect();
+        (v.len() >= BINS / 2).then(|| pct(&mut v, 0.5))
+    };
+    let (high, front, back) = (mid(0)?, mid(1)?, mid(2)?);
+    let deep = (front + back) / 2.0 + PART_R;
+    let high = high + PART_R;
+    let r = high.min(deep);
+    let c = (a + b) / 2.0 + fwd * (front - back) / 2.0;
+    Some((c, Mat3::from_cols(ax * r, up * high, fwd * deep), len / 2.0 / r))
+}
+
 /// Colliders fitted to her skin around each [`BODY`] bone, then a ball for
 /// each shoulder.
 pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
@@ -204,8 +248,19 @@ pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
         if BODY[g].1 == Kind::Along && !c.bones[*j as usize].name.starts_with("upper_arm") { continue; }
         pts[g].push(Vec3::from(c.positions[v]));
     }
-    let mut shapes: Vec<BodyShape> = pts.iter().zip(&groups).zip(BODY).filter_map(|((p, bone), (_, kind, tall))| {
-        fit(p, kind, tall).zip(*bone).map(|((c, axes, half), bone)| BodyShape { c, axes, half, bone: bone as u32 })
+    let joint = |n: &str| named(n).map(|b| Vec3::new(c.bones[b].rest[12], c.bones[b].rest[13], c.bones[b].rest[14]));
+    let all: Vec<Vec3> = (0..c.positions.len()).filter(|v| skin[*v]).map(|v| Vec3::from(c.positions[v])).collect();
+    let mut shapes: Vec<BodyShape> = pts.iter().zip(&groups).zip(BODY).filter_map(|((p, bone), (name, kind, tall))| {
+        let shape = if kind == Kind::Ridge {
+            let arm = joint(&format!("upper_arm.bend{}", &name[name.len() - 2..]));
+            joint("neck").zip(arm).and_then(|(a, b)| ridge(&all, a, b))
+        } else if kind == Kind::Band {
+            let (lo, top) = (bone.and_then(|b| joint(&c.bones[b].name))?, joint("neck")?);
+            let wide = joint("upper_arm.bend.L")?.x.abs().min(joint("upper_arm.bend.R")?.x.abs());
+            let band: Vec<Vec3> = all.iter().copied().filter(|q| q.y > lo.y && q.y < top.y && (q.x - top.x).abs() < wide).collect();
+            fit(&band, Kind::Band, tall)
+        } else { fit(p, kind, tall) };
+        shape.zip(*bone).map(|((c, axes, half), bone)| BodyShape { c, axes, half, bone: bone as u32 })
     }).collect();
     // The round of each shoulder, which the long upper-arm shape's tapered
     // end misses: a ball through the arm's skin near the shoulder joint.
