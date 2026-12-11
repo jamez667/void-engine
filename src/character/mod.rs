@@ -133,6 +133,10 @@ pub struct Character {
     fading: Option<usize>,
     loop_w: f32,
     loop_t: f32,
+    /// One looping clip giving way to another: the new one's weight over the
+    /// old (0..1), and the old one's time.
+    swap_w: f32,
+    swap_t: f32,
     /// Spring bones on (the jiggle); off holds them at the animated pose.
     pub jiggle: bool,
     time: f32,
@@ -181,6 +185,8 @@ impl Character {
             fading: None,
             loop_w: 0.0,
             loop_t: 0.0,
+            swap_w: 1.0,
+            swap_t: 0.0,
             jiggle: true,
             time: 0.0,
             phase: 0.0,
@@ -252,6 +258,8 @@ impl Character {
         };
         if next == self.looping { return true; }
         if next.is_some() && self.looping.is_none() { self.loop_t = 0.0; }
+        // Clip to clip: the new one starts from its top, blended in over the old.
+        if next.is_some() && self.looping.is_some() { self.swap_t = self.loop_t; self.loop_t = 0.0; self.swap_w = 0.0; }
         if self.looping.is_some() { self.fading = self.looping; }
         self.looping = next;
         true
@@ -265,6 +273,39 @@ impl Character {
         self.loop_w = if self.looping.is_some() { 1.0 } else { 0.0 };
         self.fading = None;
         self.loop_t = 0.0;
+        true
+    }
+
+    /// Add a clip baked elsewhere (one retargeted from Mixamo, say) for
+    /// [`Character::play`]. `bones` names its tracks and `data` holds
+    /// frames x tracks x 10 floats: each bone local to its parent, translation
+    /// xyz, rotation quaternion xyzw, scale xyz. Her bones it has no track for
+    /// hold her idle pose; tracks for bones she lacks are dropped. It replaces a
+    /// clip of the same name. False if no track matches one of her bones.
+    pub fn add_clip(&mut self, name: &str, fps: f32, bones: &[String], data: &[f32]) -> bool {
+        let n = bones.len();
+        if n == 0 || fps <= 0.0 { return false; }
+        let frames = data.len() / (n * 10);
+        let to: Vec<Option<usize>> = bones.iter().map(|b| self.skel.find(b)).collect();
+        if frames == 0 || to.iter().all(Option::is_none) { return false; }
+        let mut base = self.skel.rest_local.clone();
+        if let Some(a) = &self.idle { a.sample(0.0, 1.0, &mut base); }
+        let nb = self.skel.len();
+        let mut frame = Vec::with_capacity(nb * 10);
+        for x in &base { frame.extend_from_slice(&[x.t.x, x.t.y, x.t.z, x.r.x, x.r.y, x.r.z, x.r.w, x.s.x, x.s.y, x.s.z]); }
+        let mut out = Vec::with_capacity(frames * nb * 10);
+        for f in 0..frames {
+            let at = out.len();
+            out.extend_from_slice(&frame);
+            for (k, b) in to.iter().enumerate() {
+                if let Some(b) = b { out[at + b * 10..][..10].copy_from_slice(&data[(f * n + k) * 10..][..10]); }
+            }
+        }
+        let anim = Anim::from_clip(&format::Clip { name: name.into(), fps, frames: frames as u32, data: out }, nb);
+        match self.clips.iter().position(|a| a.name == name) {
+            Some(i) => self.clips[i] = anim,
+            None => self.clips.push(anim),
+        }
         true
     }
 
@@ -305,7 +346,13 @@ impl Character {
                 let a = &self.clips[i];
                 self.loop_t = s.clamp(0.0, 1.0) * (a.frames.max(1) - 1) as f32 / a.fps;
             }
-            let w = self.loop_w * self.loop_w * (3.0 - 2.0 * self.loop_w);
+            let mut w = self.loop_w * self.loop_w * (3.0 - 2.0 * self.loop_w);
+            self.swap_w = (self.swap_w + dt / 0.8).min(1.0);
+            self.swap_t += clip_dt;
+            if let (Some(f), true) = (self.fading.filter(|_| self.looping == Some(i)), self.swap_w < 1.0) {
+                self.clips[f].sample(self.swap_t, w, &mut self.pose.local);
+                w *= self.swap_w * self.swap_w * (3.0 - 2.0 * self.swap_w);
+            }
             self.clips[i].sample(self.loop_t, w, &mut self.pose.local);
         }
         self.pose.solve(s);
