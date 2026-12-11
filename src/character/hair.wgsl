@@ -1,4 +1,5 @@
-// Hair physics (hair_sim.rs): one 60 Hz step is one workgroup of cs_step.
+// Hair physics (hair_sim.rs): one 60 Hz step is one workgroup of cs_step, then cs_mesh
+// pushing the hair out of her skin.
 // Every particle moves on under its momentum and gravity, then the strands
 // are settled level by level from the roots out: each particle back at its
 // rest length from the one it hangs from, bent a little toward its rest
@@ -59,7 +60,17 @@ struct Model { m: mat4x4<f32> };
 // Each body shape's unit space to world this step, for looking at (HairSim::snapshot).
 @group(0) @binding(10) var<storage, read_write> shapes: array<mat4x4<f32>>;
 
+// Her skin below the head as a collider (hair_sim.rs's mesh_points): each
+// point's bind position and normal, its bones (u16 pairs) and their weights
+// (unorm8x4); and where each point is this frame (position, normal).
+struct MeshPt { pos: vec4<f32>, nrm: vec4<f32>, joints: vec2<u32>, weights: u32, _p: u32 };
+@group(1) @binding(0) var<storage, read> mesh: array<MeshPt>;
+@group(1) @binding(1) var<storage, read_write> mesh_at: array<vec4<f32>>;
+
 const NONE: u32 = 0xffffffffu;
+// Skin further than this from a particle doesn't touch it (hair_sim.rs's MESH_REACH).
+const MESH_REACH: f32 = 0.05;
+const MESH_WG: u32 = 64u;
 const WG: u32 = 256u;
 // Gravity per step squared (9.8 m/s^2 at 60 Hz).
 const GRAVITY: f32 = 0.00272;
@@ -212,3 +223,54 @@ fn cs_step(@builtin(local_invocation_index) li: u32) {
         disp[i] = vec4<f32>(xs[i].xyz - state[i * 2u + 1u].xyz, 0.0);
     }
 }
+
+// Carry her skin's points to this frame.
+@compute @workgroup_size(64)
+fn cs_mesh_skin(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= arrayLength(&mesh)) { return; }
+    let p = mesh[i];
+    let w = unpack4x8unorm(p.weights);
+    let s = bones[p.joints.x & 0xffffu] * w.x + bones[p.joints.x >> 16u] * w.y
+          + bones[p.joints.y & 0xffffu] * w.z + bones[p.joints.y >> 16u] * w.w;
+    let m = model.m * s;
+    mesh_at[i * 2u] = vec4<f32>((m * vec4<f32>(p.pos.xyz, 1.0)).xyz, 1.0);
+    mesh_at[i * 2u + 1u] = vec4<f32>(normalize((m * vec4<f32>(p.nrm.xyz, 0.0)).xyz), 0.0);
+}
+
+var<workgroup> tile: array<vec4<f32>, 128>;
+
+// After a step: each particle out of her skin, along the normal of the
+// skin point nearest it, to a particle's width out.
+@compute @workgroup_size(64)
+fn cs_mesh(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let i = gid.x;
+    let live = i < sim.count && parts[min(i, sim.count - 1u)].link.x != NONE;
+    var x = vec3<f32>(0.0, 1e6, 0.0);
+    if (live) { x = xs[i].xyz; }
+    var best = MESH_REACH * MESH_REACH;
+    var found = false;
+    var bp = vec3<f32>(0.0);
+    var bn = vec3<f32>(0.0);
+    let n = arrayLength(&mesh);
+    for (var base = 0u; base < n; base += MESH_WG) {
+        let k = base + li;
+        if (k < n) { tile[li * 2u] = mesh_at[k * 2u]; tile[li * 2u + 1u] = mesh_at[k * 2u + 1u]; }
+        workgroupBarrier();
+        let e = min(MESH_WG, n - base);
+        for (var t = 0u; t < e; t++) {
+            let d = x - tile[t * 2u].xyz;
+            let dd = dot(d, d);
+            if (dd < best) { best = dd; found = true; bp = tile[t * 2u].xyz; bn = tile[t * 2u + 1u].xyz; }
+        }
+        workgroupBarrier();
+    }
+    if (!found) { return; }
+    let h = dot(x - bp, bn);
+    if (h < PART_R) {
+        x += bn * (PART_R - h);
+        xs[i] = vec4<f32>(x, 1.0);
+        disp[i] = vec4<f32>(x - state[i * 2u + 1u].xyz, 0.0);
+    }
+}
+

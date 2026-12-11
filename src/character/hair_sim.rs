@@ -50,6 +50,8 @@ const SHOULDER: f32 = 0.09;
 const MAX_BODY: usize = 16;
 /// A particle stands for hair this far around it (hair.wgsl's `PART_R`).
 const PART_R: f32 = 0.01;
+/// Her skin as a collider is thinned to a point per cell this size, metres.
+const MESH_CELL: f32 = 0.015;
 /// No parent: a root.
 const NONE: u32 = u32::MAX;
 /// How a [`BODY`] collider is shaped.
@@ -121,8 +123,16 @@ impl BodyShape {
     }
 }
 
+/// A point of her skin, as a collider: bind position and normal, and the
+/// bones carrying it (u16 pairs) and how much (unorm8x4).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MeshPt { pos: [f32; 4], nrm: [f32; 4], joints: [u32; 2], weights: u32, _pad: u32 }
+
 struct Built {
     parts: Vec<Particle>,
+    /// Her arms and body below the head as points ([`mesh_points`]).
+    mesh: Vec<MeshPt>,
     /// Where each strand level starts in `parts`, and its end.
     levels: Vec<u32>,
     body: Vec<BodyShape>,
@@ -278,6 +288,58 @@ pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
     shapes
 }
 
+/// Her skin below the head, arms and hands included, down to the top of
+/// her hips (the longest hair reaches her waist), as a point per
+/// [`MESH_CELL`]: the vertex nearest each cell's middle, with the cell's
+/// mean normal. The head keeps its own shape (its scalp hair grows from
+/// under it).
+fn mesh_points(c: &VChar) -> Vec<MeshPt> {
+    let named = |n: &str| c.bones.iter().position(|b| b.name == n);
+    let under = |mut b: usize, top: usize| loop {
+        if b == top { break true; }
+        let p = c.bones[b].parent;
+        if p < 0 { break false; }
+        b = p as usize;
+    };
+    let (Some(spine), Some(head)) = (named("spine"), named("head")) else { return Vec::new() };
+    let hip = named("hip").or_else(|| named("pelvis"));
+    let pos = |v: usize| Vec3::from(c.positions[v]);
+    let mut nrm = vec![Vec3::ZERO; c.positions.len()];
+    let mut keep = vec![false; c.positions.len()];
+    for s in &c.submeshes {
+        if c.materials[s.material as usize].flags & MAT_SKIN == 0 { continue; }
+        let idx = &c.indices[s.first as usize..(s.first + s.count) as usize];
+        for t in idx.chunks(3) {
+            let (a, b, d) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let n = (pos(b) - pos(a)).cross(pos(d) - pos(a));
+            for v in [a, b, d] { nrm[v] += n; keep[v] = true; }
+        }
+    }
+    let mut cells: HashMap<Cell, Vec<usize>> = HashMap::new();
+    for (v, pv) in c.vertices.iter().enumerate() {
+        if !keep[v] { continue; }
+        let j = *pv.joints.iter().zip(pv.weights).max_by_key(|(_, w)| *w).unwrap().0 as usize;
+        if j >= c.bones.len() || under(j, head) { continue; }
+        if !(under(j, spine) || Some(j) == hip) { continue; }
+        cells.entry(cell(pos(v), MESH_CELL)).or_default().push(v);
+    }
+    let mut out: Vec<MeshPt> = cells.values().filter_map(|vs| {
+        let mid = vs.iter().map(|&v| pos(v)).sum::<Vec3>() / vs.len() as f32;
+        let n = vs.iter().map(|&v| nrm[v].normalize_or_zero()).sum::<Vec3>().normalize_or_zero();
+        if n == Vec3::ZERO { return None; }
+        let v = *vs.iter().min_by(|a, b| pos(**a).distance(mid).total_cmp(&pos(**b).distance(mid)))?;
+        let pv = &c.vertices[v];
+        let p = pos(v);
+        Some(MeshPt {
+            pos: [p.x, p.y, p.z, 0.0], nrm: [n.x, n.y, n.z, 0.0],
+            joints: [pv.joints[0] as u32 | (pv.joints[1] as u32) << 16, pv.joints[2] as u32 | (pv.joints[3] as u32) << 16],
+            weights: u32::from_le_bytes(pv.weights), _pad: 0,
+        })
+    }).collect();
+    out.sort_by(|a, b| a.pos[1].total_cmp(&b.pos[1]));
+    out
+}
+
 fn build(c: &VChar) -> Option<Built> {
     let head = c.bones.iter().position(|b| b.name == "head")? as u32;
     let head_at = Vec3::new(c.bones[head as usize].rest[12], c.bones[head as usize].rest[13], c.bones[head as usize].rest[14]);
@@ -411,8 +473,11 @@ fn build(c: &VChar) -> Option<Built> {
         bind[v * 3 + 1] = best[2].1 | best[3].1 << 16;
         bind[v * 3 + 2] = u32::from_le_bytes(q);
     }
+    // Every particle keeps a particle's width out of her skin, even one whose rest pose is in it
+    // (a clump of hair's middle, on her curved back): allowed in, it just stays sunk there.
+    let mesh = mesh_points(c);
     let styles = styles.iter().map(|s| s.to_string()).collect();
-    Some(Built { parts, levels, body, styles, bind, head })
+    Some(Built { parts, levels, body, styles, bind, head, mesh })
 }
 
 struct Sim {
@@ -425,6 +490,13 @@ struct Sim {
     ncaps: Mutex<u32>,
     g0: wgpu::BindGroup,
     step: wgpu::ComputePipeline,
+    /// Her skin as a collider ([`mesh_points`]): its bind group, the pass
+    /// that carries its points to this frame, the one that pushes the hair
+    /// out of it after each step, and how many points.
+    g1: wgpu::BindGroup,
+    mesh_skin: wgpu::ComputePipeline,
+    mesh_push: wgpu::ComputePipeline,
+    nmesh: u32,
     last: Mutex<Option<Instant>>,
     /// (bend_tip, damp, bend_root, loose_at), and [`HairSim::set_air`]'s.
     motion: Mutex<(f32, f32, f32, f32)>,
@@ -524,13 +596,33 @@ impl HairSim {
                 res(4, &uni), res(5, &state), res(6, &disp), res(7, &x), res(8, &caps), res(9, &body), res(10, &shapes),
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hair sim"), source: wgpu::ShaderSource::Wgsl(include_str!("hair.wgsl").into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hair sim"), bind_group_layouts: &[&l0], push_constant_ranges: &[] });
-        let step = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("hair sim"), layout: Some(&layout), module: &shader, entry_point: "cs_step", compilation_options: Default::default(), cache: None,
+        // Her skin as a collider: its points, and where they are this frame
+        // (two each: position, normal).
+        let nmesh = b.mesh.len() as u32;
+        let mut mesh = b.mesh.clone();
+        if mesh.is_empty() { mesh.push(bytemuck::Zeroable::zeroed()); }
+        let mesh = buf("hair mesh", bytemuck::cast_slice(&mesh), st);
+        let mesh_at = buf("hair mesh at", &vec![0u8; mesh.size() as usize], st);
+        // A group of its own: with group 0's eight that's ten storage buffers in a stage, over
+        // the default limit of eight, which wgpu 22 checks per group (it takes the max, not the
+        // sum). A wgpu that sums them needs the device to ask for more.
+        let l1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hair mesh"),
+            entries: &[e(0, sb(true)), e(1, sb(false))],
         });
+        let g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hair mesh"), layout: &l1,
+            entries: &[res(0, &mesh), res(1, &mesh_at)],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hair sim"), source: wgpu::ShaderSource::Wgsl(include_str!("hair.wgsl").into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hair sim"), bind_group_layouts: &[&l0, &l1], push_constant_ranges: &[] });
+        let pipe = |entry_point: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("hair sim"), layout: Some(&layout), module: &shader, entry_point, compilation_options: Default::default(), cache: None,
+        });
+        let (step, mesh_skin, mesh_push) = (pipe("cs_step"), pipe("cs_mesh_skin"), pipe("cs_mesh"));
         let sim = Sim {
             count: np as u32, head: b.head, levels: nlev, nbody, uni, caps, ncaps: Mutex::new(0), g0, step, last: Mutex::new(None),
+            g1, mesh_skin, mesh_push, nmesh,
             motion: Mutex::new((BEND_TIP, DAMP, BEND_ROOT, LOOSE_AT)), air: Mutex::new(0.0), still: Mutex::new(0.0), hold: Mutex::new(0.0), time: Mutex::new(0.0),
             x, shapes, parents: b.parts.iter().map(|p| p.link[0]).collect(), halves: b.body.iter().map(|k| k.half).collect(),
             styles: b.parts.iter().map(|p| b.styles[p.link[1] as usize].clone()).collect(),
@@ -629,9 +721,21 @@ impl HairSim {
             air, time, still: still / 60.0, ncaps, nbody: s.nbody, hold, _pad: [0; 2],
         }));
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hair sim"), timestamp_writes: None });
-        pass.set_pipeline(&s.step);
         pass.set_bind_group(0, &s.g0, &[]);
-        // A step is one workgroup, settling the strands level by level.
-        for _ in 0..steps { pass.dispatch_workgroups(1, 1, 1); }
+        pass.set_bind_group(1, &s.g1, &[]);
+        if s.nmesh > 0 {
+            pass.set_pipeline(&s.mesh_skin);
+            pass.dispatch_workgroups(s.nmesh.div_ceil(64), 1, 1);
+        }
+        // A step is one workgroup, settling the strands level by level; then
+        // her skin pushes out what got into her, all over the GPU at once.
+        for _ in 0..steps {
+            pass.set_pipeline(&s.step);
+            pass.dispatch_workgroups(1, 1, 1);
+            if s.nmesh > 0 {
+                pass.set_pipeline(&s.mesh_push);
+                pass.dispatch_workgroups(s.count.div_ceil(64), 1, 1);
+            }
+        }
     }
 }
