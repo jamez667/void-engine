@@ -26,8 +26,12 @@ struct Sim {
     // Hair-on-hair friction: moving slower than this against the head
     // (metres per step) stops dead, twice it not at all; 0 none.
     still: f32,
-    _d: f32,
+    // Capsules in `caps` to keep out of (her hands, say).
+    ncaps: u32,
 };
+
+// Each capsule two entries: xyz one end and w its radius, xyz the other end.
+struct Caps { c: array<vec4<f32>, 128> };
 
 struct Model { m: mat4x4<f32> };
 
@@ -41,6 +45,7 @@ struct Model { m: mat4x4<f32> };
 @group(0) @binding(6) var<storage, read_write> disp: array<vec4<f32>>;
 // Her vertex positions with this frame's morphs (breathing) applied, unskinned.
 @group(0) @binding(7) var<storage, read> pos: array<f32>;
+@group(0) @binding(8) var<uniform> caps: Caps;
 @group(1) @binding(0) var<storage, read> cur_in: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> cur_out: array<vec4<f32>>;
 
@@ -52,6 +57,9 @@ const TIE: f32 = 0.8;
 // Further than this from where the head carries it (a teleport, a cut):
 // start from there.
 const SNAP: f32 = 0.3;
+// A particle stands for hair this far around it (half a lattice cell),
+// so a thin finger between two particles still moves the hair.
+const PART_R: f32 = 0.01;
 
 @compute @workgroup_size(64)
 fn cs_predict(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -115,6 +123,18 @@ fn cs_solve(@builtin(global_invocation_id) id: vec3<u32>) {
             if (l > 1e-6) { corr += d * ((r - l) / l) * select(0.5, 0.5 * sim.slack, l < r); }
         }
         if (n > 0u) { x += corr / f32(n) * TIE; }
+        // Out of the capsules (a hand through her hair pushes it aside).
+        for (var c = 0u; c < sim.ncaps; c++) {
+            let a = caps.c[c * 2u];
+            let b = caps.c[c * 2u + 1u].xyz;
+            let ab = b - a.xyz;
+            let h = clamp(dot(x - a.xyz, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+            let q = a.xyz + ab * h;
+            let d = x - q;
+            let l = length(d);
+            let r = a.w + PART_R;
+            if (l < r && l > 1e-6) { x = q + d * (r / l); }
+        }
         // Out of the body: no nearer its surface than it may come.
         if (p.body.w > -1.0) {
             let mb = model.m * skin(p.bskin);
