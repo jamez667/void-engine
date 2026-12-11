@@ -23,7 +23,9 @@ struct Sim {
     // Moving air (m/s^2 at the loosest) and the sim's clock (seconds).
     air: f32,
     time: f32,
-    _c: f32,
+    // Hair-on-hair friction: moving slower than this against the head
+    // (metres per step) stops dead, twice it not at all; 0 none.
+    still: f32,
     _d: f32,
 };
 
@@ -60,7 +62,8 @@ fn cs_predict(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = (m * vec4<f32>(p.rest.xyz, 1.0)).xyz;
     var cur = cur_out[i].xyz;
     var prev = state[i * 2u].xyz;
-    if (sim.reset != 0u || distance(cur, t) > SNAP) { cur = t; prev = t; }
+    var tprev = state[i * 2u + 1u].xyz;
+    if (sim.reset != 0u || distance(cur, t) > SNAP) { cur = t; prev = t; tprev = t; }
     // The rest drape already hangs under gravity: only the head's tilt from
     // upright pulls the hair off it.
     let down = normalize((m * vec4<f32>(0.0, -1.0, 0.0, 0.0)).xyz);
@@ -73,7 +76,11 @@ fn cs_predict(@builtin(global_invocation_id) id: vec3<u32>) {
                       sin(sim.time * 2.6 + ph * 1.3) + 0.5 * sin(sim.time * 4.3 + ph * 0.4))
           * (0.6 + 0.4 * sin(sim.time * 0.37));
     let a = w * sim.air * (1.0 - k) / 3600.0;
-    let next = mix(cur + (cur - prev) * sim.damp + g + a, t, k);
+    // Its swing against the head, stilled by friction when slow.
+    let vh = t - tprev;
+    var vr = cur - prev - vh;
+    if (sim.still > 0.0) { vr *= smoothstep(sim.still, 2.0 * sim.still, length(vr)); }
+    let next = mix(cur + (vh + vr) * sim.damp + g + a, t, k);
     state[i * 2u] = vec4<f32>(cur, 1.0);
     state[i * 2u + 1u] = vec4<f32>(t, 1.0);
     cur_out[i] = vec4<f32>(next, 1.0);

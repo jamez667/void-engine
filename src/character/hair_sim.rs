@@ -71,7 +71,7 @@ struct Particle {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SimU { head: u32, count: u32, reset: u32, _pad: u32, k_tip: f32, damp: f32, slack: f32, loose_at: f32, air: f32, time: f32, _c: [f32; 2] }
+struct SimU { head: u32, count: u32, reset: u32, _pad: u32, k_tip: f32, damp: f32, slack: f32, loose_at: f32, air: f32, time: f32, still: f32, _d: f32 }
 
 struct Built {
     parts: Vec<Particle>,
@@ -243,6 +243,8 @@ struct Sim {
     /// (k_tip, damp, slack, loose_at), and [`HairSim::set_air`]'s.
     motion: Mutex<(f32, f32, f32, f32)>,
     air: Mutex<f32>,
+    /// [`HairSim::set_friction`]'s, m/s.
+    still: Mutex<f32>,
     /// Seconds simulated, for the air's gusts.
     time: Mutex<f32>,
 }
@@ -283,7 +285,7 @@ impl HairSim {
         let bb = buf("hair b", &zeros, st);
         let disp = buf("hair disp", &zeros, st);
         let bind = buf("hair bind", bytemuck::cast_slice(&b.bind), st);
-        let uni = buf("hair sim", bytemuck::bytes_of(&SimU { head: b.head, count: np as u32, reset: 1, _pad: 0, k_tip: K_TIP, damp: DAMP, slack: SLACK, loose_at: LOOSE_AT, air: 0.0, time: 0.0, _c: [0.0; 2] }), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let uni = buf("hair sim", bytemuck::bytes_of(&SimU { head: b.head, count: np as u32, reset: 1, _pad: 0, k_tip: K_TIP, damp: DAMP, slack: SLACK, loose_at: LOOSE_AT, air: 0.0, time: 0.0, still: 0.0, _d: 0.0 }), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
 
         let e = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let sb = |read_only| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
@@ -316,7 +318,7 @@ impl HairSim {
         let pipe = |entry_point| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hair sim"), layout: Some(&layout), module: &shader, entry_point, compilation_options: Default::default(), cache: None,
         });
-        let sim = Sim { count: np as u32, head: b.head, uni, g0, ab, ba, predict: pipe("cs_predict"), solve: pipe("cs_solve"), last: Mutex::new(None), motion: Mutex::new((K_TIP, DAMP, SLACK, LOOSE_AT)), air: Mutex::new(0.0), time: Mutex::new(0.0) };
+        let sim = Sim { count: np as u32, head: b.head, uni, g0, ab, ba, predict: pipe("cs_predict"), solve: pipe("cs_solve"), last: Mutex::new(None), motion: Mutex::new((K_TIP, DAMP, SLACK, LOOSE_AT)), air: Mutex::new(0.0), still: Mutex::new(0.0), time: Mutex::new(0.0) };
         HairSim { bind, disp, sim: Some(sim), bytes }
     }
 
@@ -338,6 +340,13 @@ impl HairSim {
         if let Some(s) = &self.sim { *s.air.lock().unwrap() = air.max(0.0); }
     }
 
+    /// Hair-on-hair friction: hair swinging slower than `still` (m/s)
+    /// against her head stops, so small head moves carry it without a
+    /// wobble; twice that and faster swings freely. Default 0, none.
+    pub fn set_friction(&self, still: f32) {
+        if let Some(s) = &self.sim { *s.still.lock().unwrap() = still.max(0.0); }
+    }
+
     /// Particles simulated (0 for none).
     pub fn particles(&self) -> u32 { self.sim.as_ref().map_or(0, |s| s.count) }
 
@@ -354,8 +363,9 @@ impl HairSim {
         let steps = if reset { 1 } else { ((dt.unwrap_or(0.0) * 60.0).round() as u32).clamp(1, MAX_STEPS) };
         let (k_tip, damp, slack, loose_at) = *s.motion.lock().unwrap();
         let air = *s.air.lock().unwrap();
+        let still = *s.still.lock().unwrap();
         let time = { let mut t = s.time.lock().unwrap(); *t = (*t + steps as f32 / 60.0) % 3600.0; *t };
-        queue.write_buffer(&s.uni, 0, bytemuck::bytes_of(&SimU { head: s.head, count: s.count, reset: reset as u32, _pad: 0, k_tip, damp, slack, loose_at, air, time, _c: [0.0; 2] }));
+        queue.write_buffer(&s.uni, 0, bytemuck::bytes_of(&SimU { head: s.head, count: s.count, reset: reset as u32, _pad: 0, k_tip, damp, slack, loose_at, air, time, still: still / 60.0, _d: 0.0 }));
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hair sim"), timestamp_writes: None });
         let wg = s.count.div_ceil(64);
         pass.set_bind_group(0, &s.g0, &[]);
