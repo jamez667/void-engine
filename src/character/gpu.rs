@@ -9,6 +9,7 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use super::format::{Submesh, TexFormat, VChar, MAT_CUTOUT, MAT_DOUBLE_SIDED, MAT_EYE};
+use super::hair_sim::HairSim;
 
 /// Views per frame (2 eyes; 4 leaves room for a desktop mirror/shots).
 pub const MAX_VIEWS: u32 = 4;
@@ -49,6 +50,8 @@ struct SceneU {
     key_col: [f32; 4],
     fill_dir: [f32; 4],
     fill_col: [f32; 4],
+    front_dir: [f32; 4],
+    front_col: [f32; 4],
     sky: [f32; 4],
     ground: [f32; 4],
     params: [f32; 4],
@@ -90,9 +93,20 @@ pub struct Lighting {
     pub key_col: Vec3,
     pub fill_dir: Vec3,
     pub fill_col: Vec3,
+    /// A third light square-on from the camera (e.g. a webcam ring light):
+    /// off by default (`front_col` black) since only the companion wants
+    /// it, to soften `self_shadow`'s shadows on the side facing the viewer.
+    pub front_dir: Vec3,
+    pub front_col: Vec3,
     pub sky: Vec3,
     pub ground: Vec3,
     pub exposure: f32,
+    /// Gate the key light itself through the shadow map (`CharacterGpu::set_lights`'s
+    /// `shadow`), so her own nose/brow/chin cast onto her rather than just
+    /// dimming point lights the way [`crate::lighting`]'s office rig uses it.
+    /// Off by default: existing callers that pass a shadow matrix for point
+    /// lights (the office rig) don't also want their key/fill re-shadowed.
+    pub self_shadow: bool,
     /// Map the lit colour through the display LUT ([`CharacterGpu::set_display_lut`],
     /// e.g. Blender's AgX view) instead of the built-in ACES curve. Off by
     /// default; the LUT starts black, so only turn it on once one is set.
@@ -116,9 +130,12 @@ impl Default for Lighting {
             key_col: Vec3::new(2.3, 2.1, 1.9),
             fill_dir: Vec3::new(-0.8, 0.3, 0.6),
             fill_col: Vec3::new(0.45, 0.5, 0.6),
+            front_dir: Vec3::new(0.0, 0.0, 1.0),
+            front_col: Vec3::ZERO,
             sky: Vec3::new(0.30, 0.32, 0.36),
             ground: Vec3::new(0.14, 0.12, 0.10),
             exposure: 1.0,
+            self_shadow: false,
             display_lut: false,
             cutout_soft: 0.0,
             env_spec: 0.0,
@@ -140,8 +157,13 @@ pub struct CharacterGpu {
     scene: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mats: Vec<(wgpu::BindGroup, u32)>,
-    /// Each material's uniform (`MatU`), for [`CharacterGpu::set_iris`].
+    /// Each material's uniform (`MatU`), for [`CharacterGpu::set_iris`] and
+    /// [`CharacterGpu::set_tint`].
     mat_bufs: Vec<wgpu::Buffer>,
+    /// Each material's own `color`, file order, so [`CharacterGpu::set_tint`]
+    /// can multiply from the original rather than compounding onto whatever
+    /// it last wrote.
+    mat_colors: Vec<[f32; 4]>,
     /// Untextured stand-ins for the opaque materials (clay view).
     plain: Vec<wgpu::BindGroup>,
     /// Material names, file order (for [`CharacterGpu::hidden`]).
@@ -153,9 +175,24 @@ pub struct CharacterGpu {
     /// Draw opaque materials untextured in a neutral clay; cutouts keep
     /// their textures, since their alpha is the shape.
     pub untextured: bool,
+    /// Premultiply cutout (hair) fragments' RGB by their own alpha, instead
+    /// of the default straight alpha. Opaque silhouette edges already come
+    /// out premultiplied for free from the MSAA resolve (an uncovered
+    /// subsample is exactly zero), but a cutout's partial alpha comes from
+    /// its mask texture, not geometric coverage, so it isn't premultiplied
+    /// unless asked for here. Everything on screen composites straight
+    /// alpha onto an opaque backdrop, where the distinction is invisible;
+    /// only `memosy.ai-vr`'s `--companion` mode reads this frame back and
+    /// feeds it to `UpdateLayeredWindow`, which wants it premultiplied, so
+    /// it's the one caller that sets this.
+    pub premultiply_cutout: bool,
     submeshes: Vec<Submesh>,
     opaque: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
+    /// `cutout` writing opaque samples under its own coverage mask
+    /// (`fs_masked`), used in its place when `premultiply_cutout` is set on
+    /// a 4x target.
+    cutout_masked: Option<wgpu::RenderPipeline>,
     /// Cutouts' blended fringe ([`Lighting::cutout_soft`]).
     soft: wgpu::RenderPipeline,
     /// Whether the last [`CharacterGpu::upload`] asked for `soft`.
@@ -167,8 +204,14 @@ pub struct CharacterGpu {
     /// Her depth-only pass into the shadow map (no shadow map bound).
     shadow_bg: wgpu::BindGroup,
     shadow_pipe: wgpu::RenderPipeline,
+    /// The same for cutouts (her hair): alpha-tested, so strands cast strand shadows.
+    shadow_cut_pipe: wgpu::RenderPipeline,
     /// The display LUT ([`CharacterGpu::set_display_lut`]).
     lut: wgpu::Texture,
+    /// Her hair's physics, stepped in [`CharacterGpu::encode_morphs`].
+    pub hair: HairSim,
+    /// Seconds per frame for the hair (offline renders); `None` for the wall clock.
+    pub hair_dt: Option<f32>,
     pos_bytes: u64,
     pub samples: u32,
     /// Bytes this character holds on the GPU (buffers + textures).
@@ -237,6 +280,8 @@ impl CharacterGpu {
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
             compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
         });
+        let hair = HairSim::new(device, c, &scene, &bones, &pos_work);
+        gpu_bytes += hair.bytes;
         let morph_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char morph params"), size: MORPH_STRIDE * c.morphs.len().max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         // Textures.
@@ -294,6 +339,8 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         // The shadow pass can't bind the map it's drawing into.
@@ -303,6 +350,9 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                // The hair sim's swing, for the cutout shadow pass.
+                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -311,6 +361,8 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
             ],
         });
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -333,6 +385,8 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&lut.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut_smp) },
+                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
             ],
         });
         let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
@@ -377,22 +431,25 @@ impl CharacterGpu {
             wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] },
             wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![1 => Snorm16x2, 2 => Unorm16x2, 3 => Uint16x4, 4 => Unorm8x4] },
         ];
-        let make = |cutout: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(if cutout { "char cutout" } else { "char opaque" }),
+        // `masked`: the cutout pass writing its own sample mask (fs_masked)
+        // in place of hardware alpha to coverage.
+        let make = |cutout: bool, masked: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if masked { "char cutout masked" } else if cutout { "char cutout" } else { "char opaque" }),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: "fs_main", compilation_options: Default::default(),
+                module: &shader, entry_point: if masked { "fs_masked" } else { "fs_main" }, compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState { cull_mode: if cutout { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
-            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: cutout && samples > 1 },
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: cutout && !masked && samples > 1 },
             multiview: None,
             cache: None,
         });
-        let opaque = make(false);
-        let cutout = make(true);
+        let opaque = make(false, false);
+        let cutout = make(true, false);
+        let cutout_masked = (samples == 4).then(|| make(true, true));
         // Premultiplied over what's there, testing depth but not writing it.
         let soft = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("char cutout soft"),
@@ -413,6 +470,17 @@ impl CharacterGpu {
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
             vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow", buffers: &vbufs, compilation_options: Default::default() },
             fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(shadow_depth()),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let shadow_cut_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char shadow cutout"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow cutout"), bind_group_layouts: &[&shadow_layout, &mat_layout], push_constant_ranges: &[] })),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow_cut", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_shadow_cut", targets: &[], compilation_options: Default::default() }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(shadow_depth()),
             multisample: Default::default(),
@@ -445,8 +513,9 @@ impl CharacterGpu {
 
         CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
-            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false,
-            submeshes: c.submeshes.clone(), opaque, cutout, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, lut, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            mat_colors: c.materials.iter().map(|m| m.color).collect(),
+            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 
@@ -459,8 +528,9 @@ impl CharacterGpu {
             model: model.to_cols_array(),
             key_dir: v4(light.key_dir, 0.0), key_col: v4(light.key_col, 0.0),
             fill_dir: v4(light.fill_dir, 0.0), fill_col: v4(light.fill_col, 0.0),
+            front_dir: v4(light.front_dir, 0.0), front_col: v4(light.front_col, 0.0),
             sky: v4(light.sky, 0.0), ground: v4(light.ground, 0.0),
-            params: [light.exposure, if self.samples > 1 { 1.0 } else { 0.0 }, 0.0, 0.0],
+            params: [light.exposure, if self.samples > 1 { 1.0 } else { 0.0 }, if self.premultiply_cutout { 1.0 } else { 0.0 }, if light.self_shadow { 1.0 } else { 0.0 }],
             look: [if light.display_lut { 1.0 } else { 0.0 }, light.cutout_soft.clamp(0.0, 1.0), light.env_spec.max(0.0), 0.0],
         };
         queue.write_buffer(&self.scene, 0, bytemuck::bytes_of(&s));
@@ -493,6 +563,21 @@ impl CharacterGpu {
         let at = std::mem::offset_of!(MatU, iris) as u64;
         for (u, (_, flags)) in self.mat_bufs.iter().zip(&self.mats) {
             if flags & MAT_EYE != 0 { queue.write_buffer(u, at, bytemuck::bytes_of(&iris)); }
+        }
+    }
+
+    /// Multiply every material whose name `matches` by `factor` (below 1
+    /// darkens, since this writes straight into `mat.color`, unlike
+    /// `set_iris`'s own blend, which re-normalises so it can only ever
+    /// shift hue, not brightness). From each material's own original
+    /// colour, so repeated calls don't compound. Kept until set again.
+    pub fn set_tint(&self, queue: &wgpu::Queue, matches: impl Fn(&str) -> bool, factor: Vec3) {
+        let at = std::mem::offset_of!(MatU, color) as u64;
+        for ((u, name), orig) in self.mat_bufs.iter().zip(&self.mat_names).zip(&self.mat_colors) {
+            if matches(name) {
+                let c = [orig[0] * factor.x, orig[1] * factor.y, orig[2] * factor.z, orig[3]];
+                queue.write_buffer(u, at, bytemuck::bytes_of(&c));
+            }
         }
     }
 
@@ -586,12 +671,26 @@ impl CharacterGpu {
             if self.mats[m].1 & MAT_CUTOUT != 0 || self.hidden.get(m) == Some(&true) { continue; }
             pass.draw_indexed(s.first..s.first + s.count, 0, 0..1);
         }
+        pass.set_pipeline(&self.shadow_cut_pipe);
+        for s in &self.submeshes {
+            let m = s.material as usize;
+            let (bg, flags) = &self.mats[m];
+            if flags & MAT_CUTOUT == 0 || self.hidden.get(m) == Some(&true) { continue; }
+            pass.set_bind_group(1, bg, &[]);
+            pass.draw_indexed(s.first..s.first + s.count, 0, 0..1);
+        }
     }
 
     /// Reset positions and apply morph `weights` (index = morph order in
-    /// the file). Must be encoded before any pass that draws.
+    /// the file), and step her hair ([`HairSim`]). Must be encoded after
+    /// [`CharacterGpu::upload`] and before any pass that draws.
     pub fn encode_morphs(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, weights: &[f32]) {
         enc.copy_buffer_to_buffer(&self.pos_base, 0, &self.pos_work, 0, self.pos_bytes);
+        self.encode_deltas(queue, enc, weights);
+        self.hair.encode(queue, enc, self.hair_dt);
+    }
+
+    fn encode_deltas(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, weights: &[f32]) {
         let Some(bg) = &self.morph_bg else { return };
         let active: Vec<usize> = (0..self.morph_ranges.len()).filter(|&i| weights.get(i).is_some_and(|w| w.abs() > 1e-3)).collect();
         if active.is_empty() { return; }
@@ -615,7 +714,8 @@ impl CharacterGpu {
         pass.set_vertex_buffer(1, self.attrs.slice(..));
         pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
         for cut in [false, true] {
-            pass.set_pipeline(if cut { &self.cutout } else { &self.opaque });
+            let masked = self.cutout_masked.as_ref().filter(|_| self.premultiply_cutout);
+            pass.set_pipeline(if cut { masked.unwrap_or(&self.cutout) } else { &self.opaque });
             for s in &self.submeshes {
                 let m = s.material as usize;
                 let (bg, flags) = &self.mats[m];

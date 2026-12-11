@@ -12,6 +12,8 @@ struct Scene {
     key_col: vec4<f32>,
     fill_dir: vec4<f32>,
     fill_col: vec4<f32>,
+    front_dir: vec4<f32>,  // xyz towards a light square-on from the camera
+    front_col: vec4<f32>,
     sky: vec4<f32>,
     ground: vec4<f32>,
     params: vec4<f32>,     // x exposure, y alpha-to-coverage on
@@ -51,6 +53,10 @@ struct Material {
 @group(0) @binding(5) var shadow_smp: sampler_comparison;
 @group(0) @binding(6) var display_lut: texture_3d<f32>;
 @group(0) @binding(7) var lut_smp: sampler;
+// Hair physics (hair_sim.rs): per vertex, three words (particle indices as
+// u16 pairs, weights unorm8x4; zero off the hair); each particle's offset.
+@group(0) @binding(8) var<storage, read> hair_bind: array<u32>;
+@group(0) @binding(9) var<storage, read> hair_disp: array<vec4<f32>>;
 
 @group(1) @binding(0) var t_base: texture_2d<f32>;
 @group(1) @binding(1) var t_nrm: texture_2d<f32>;
@@ -74,6 +80,18 @@ const SQUISH_AT: f32 = 1.7;
 const SPREAD: f32 = 0.5;
 // Point lights are scaled up to her HDR (key 1-2) before the tonemap.
 const POINT_GAIN: f32 = 1.4;
+// Eye catchlights: a light mirrored in the moisture film, a disc about 12
+// degrees in radius (a screen at arm's length) with a soft edge (cosines of its outer and inner radius),
+// at the radiance of an area light that size (far above its irradiance).
+const EYE_CATCH_OUTER: f32 = 0.975;
+const EYE_CATCH_INNER: f32 = 0.985;
+const EYE_CATCH_GAIN: f32 = 50.0;
+// The cornea: radius of curvature and the limbus (the iris' edge), metres;
+// the eye texture's metres per UV unit and its irises' v.
+const EYE_CORNEA_R: f32 = 0.0078;
+const EYE_LIMBUS: f32 = 0.006;
+const EYE_UV_M: f32 = 0.048;
+const EYE_IRIS_V: f32 = 0.25;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -99,12 +117,22 @@ fn oct_decode(e: vec2<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_main(v: VIn, @builtin(instance_index) rigid: u32) -> VOut {
+fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) vi: u32) -> VOut {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     let m = scene.model * skin;
     var world = (m * vec4<f32>(v.pos, 1.0)).xyz;
     let n = (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz;
+    // Hair swung off where the head carries it, by its nearest particles.
+    if (vi * 3u + 2u < arrayLength(&hair_bind)) {
+        let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
+        if (hw.x > 0.0) {
+            let a = hair_bind[vi * 3u];
+            let b = hair_bind[vi * 3u + 1u];
+            world += hair_disp[a & 0xffffu].xyz * hw.x + hair_disp[a >> 16u].xyz * hw.y
+                   + hair_disp[b & 0xffffu].xyz * hw.z + hair_disp[b >> 16u].xyz * hw.w;
+        }
+    }
     // Pressed in by fingertips: wherever a finger reaches below this layer,
     // the layer moves in (along her body's normal there, the same for every
     // vertex so hard edges stay joined) to meet it: skin a little, a loose
@@ -165,6 +193,39 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     return lights.shadow * (scene.model * skin * vec4<f32>(v.pos, 1.0));
+}
+
+// Cutouts (her hair) into the shadow map: swung by the hair sim as vs_main
+// has them, their see-through parts alpha-tested away in fs_shadow_cut, so
+// the strands cast strand shadows rather than none (or solid cards).
+struct ShadowCut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_shadow_cut(v: VIn, @builtin(vertex_index) vi: u32) -> ShadowCut {
+    let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
+             + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
+    var world = (scene.model * skin * vec4<f32>(v.pos, 1.0)).xyz;
+    if (vi * 3u + 2u < arrayLength(&hair_bind)) {
+        let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
+        if (hw.x > 0.0) {
+            let a = hair_bind[vi * 3u];
+            let b = hair_bind[vi * 3u + 1u];
+            world += hair_disp[a & 0xffffu].xyz * hw.x + hair_disp[a >> 16u].xyz * hw.y
+                   + hair_disp[b & 0xffffu].xyz * hw.z + hair_disp[b >> 16u].xyz * hw.w;
+        }
+    }
+    var o: ShadowCut;
+    o.clip = lights.shadow * vec4<f32>(world, 1.0);
+    o.uv = v.uv;
+    return o;
+}
+
+@fragment
+fn fs_shadow_cut(i: ShadowCut) {
+    if ((textureSample(t_base, samp, i.uv) * mat.color).a < 0.5) { discard; }
 }
 
 // How much of the overhead light reaches `p` (1 lit .. 0 shadowed): eight
@@ -245,11 +306,12 @@ fn fresnel_dielectric(cosi: f32, eta: f32) -> f32 {
 }
 
 // The light arriving from around `d`: what a surface facing `d` gathers from
-// the key, fill and sky/ground. A broad glossy lobe's reflection of them, as
-// a glossy surface reflects Blender's uniform world.
-fn gathered(d: vec3<f32>) -> vec3<f32> {
-    return scene.key_col.rgb * max(dot(d, normalize(scene.key_dir.xyz)), 0.0)
+// the key, fill, front and sky/ground. A broad glossy lobe's reflection of
+// them, as a glossy surface reflects Blender's uniform world.
+fn gathered(d: vec3<f32>, key_shadow: f32) -> vec3<f32> {
+    return scene.key_col.rgb * max(dot(d, normalize(scene.key_dir.xyz)), 0.0) * key_shadow
         + scene.fill_col.rgb * max(dot(d, normalize(scene.fill_dir.xyz)), 0.0)
+        + scene.front_col.rgb * max(dot(d, normalize(scene.front_dir.xyz)), 0.0)
         + mix(scene.ground.rgb, scene.sky.rgb, d.y * 0.5 + 0.5);
 }
 
@@ -281,7 +343,45 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         alpha = 1.0;
     }
     var o: FOut;
-    o.color = vec4<f32>(s.rgb, alpha);
+    var rgb = s.rgb;
+    // Opt-in (scene.params.z, see CharacterGpu::premultiply_cutout): scale
+    // by this fragment's own alpha. Opaque fragments already have alpha
+    // 1.0 here, so this is a no-op for them; it only changes cutout (hair)
+    // fragments, whose alpha comes from a mask texture rather than
+    // geometric MSAA coverage and so isn't premultiplied otherwise.
+    if (scene.params.z > 0.5) { rgb = rgb * alpha; }
+    o.color = vec4<f32>(rgb, alpha);
+    return o;
+}
+
+struct MaskedOut {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) mask: u32,
+};
+
+// fs_main's cutout coverage for a 4x target whose frame is read back with
+// its alpha (CharacterGpu::premultiply_cutout): the sharpened alpha picks how
+// many of the 4 samples to cover, as alpha to coverage would, but each one is
+// written opaque. Hardware alpha to coverage also writes that partial alpha
+// into the samples it covers, so where the sharpened alpha stays fractional
+// (most of the hair once she's drawn small) the frame came out see-through,
+// over her shoulder as much as over the desktop. Covered samples replace
+// what's under them, so the resolve's alpha is the coverage and its colour is
+// premultiplied by it. The rotation varies which samples per pixel, so
+// stacked strands don't all land on the same ones.
+@fragment
+fn fs_masked(i: VOut, @builtin(front_facing) front: bool) -> MaskedOut {
+    let s = shade(i, front);
+    let width = max(fwidth(s.a), 1e-4);
+    let alpha = clamp((s.a - cut_at()) / width + 0.5, 0.0, 1.0);
+    let n = u32(round(alpha * 4.0));
+    if (n == 0u) { discard; }
+    let p = vec2<u32>(i.clip.xy);
+    let r = (p.x * 3u + p.y * 5u + (p.x ^ p.y)) & 3u;
+    let m = (1u << n) - 1u;
+    var o: MaskedOut;
+    o.color = vec4<f32>(s.rgb, 1.0);
+    o.mask = ((m << r) | (m >> (4u - r))) & 15u;
     return o;
 }
 
@@ -318,9 +418,20 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     let skin = (flags & SKIN) != 0u;
     var gloss = 24.0; var spec_k = 0.06;
     if (skin) { gloss = 18.0; spec_k = 0.12; }
-    if ((flags & EYE) != 0u) { gloss = 120.0; spec_k = 0.8; }
-    var c = light(n, v, normalize(scene.key_dir.xyz), scene.key_col.rgb, skin, gloss, spec_k);
+    // Eyes have no gloss of their own (Blender's Eye: Specular 0): the shine is
+    // the moisture film's, below.
+    if ((flags & EYE) != 0u) { spec_k = 0.0; }
+    // scene.params.w (see CharacterGpu::upload, Lighting::self_shadow): gate
+    // the key light itself through the shadow map, so her own nose/brow/chin
+    // cast onto her face, unlike the room rig below which only ever shadows
+    // point lights. Fill stays unshadowed so shadowed skin isn't pitch black.
+    let key_shadow = select(1.0, shadow_at(i.world, normalize(i.normal) * select(-1.0, 1.0, front)), scene.params.w > 0.5);
+    var c = light(n, v, normalize(scene.key_dir.xyz), scene.key_col.rgb, skin, gloss, spec_k) * key_shadow;
     c += light(n, v, normalize(scene.fill_dir.xyz), scene.fill_col.rgb, skin, gloss, spec_k * 0.5);
+    // Square-on from the camera, unshadowed, diffuse only: softens the side
+    // of self_shadow facing the viewer without the double catchlight a
+    // near-view-aligned light's specular term would add to the eyes.
+    c += light(n, v, normalize(scene.front_dir.xyz), scene.front_col.rgb, skin, gloss, 0.0);
     // The room's lights near her, shadowed by the one overhead map.
     var pts = vec3<f32>(0.0);
     for (var k = 0u; k < min(u32(lights.info.x), 16u); k++) {
@@ -360,7 +471,38 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
         let c = abs(dot(nf, v));
         let f = 0.5 * (fresnel_dielectric(c, mat.thin.y) + fresnel_dielectric(c, 1.0 / mat.thin.y)) * mat.thin.x;
         let open = clamp(mat.thin.w * (0.75 + 0.25 * r.y) + (1.0 - base.a) * (1.0 - mat.thin.w), 0.0, 1.0);
-        lit = lit * (1.0 - f) + mix(lit, gathered(r), open) * f;
+        lit = lit * (1.0 - f) + mix(lit, gathered(r, key_shadow), open) * f;
+    }
+    // Eye shine: Blender's EyeMoisture shell, a clear film (IOR 1.38, roughness
+    // 0) over the eye. It mirrors the sky/ground and the lights as discs
+    // (catchlights), by its Fresnel: faint face-on, strong toward the rim.
+    // Over the iris the film is the cornea, a dome (EYE_CORNEA_R) bulging out
+    // of the eyeball, found from the iris' centre in UV (each eye's at
+    // EYE_IRIS_V, u a quarter in from its side); the eyeball's own normal is
+    // smooth across but nearly flat top to bottom, so it alone would never
+    // put a light above the pupil. The front light (her screen, by
+    // ScreenLight) is the one that lands on the iris; the key's, from high
+    // up, mostly hides under the upper lid.
+    if ((flags & EYE) != 0u) {
+        var g = normalize(i.normal);
+        if (!front) { g = -g; }
+        // The texture's u runs to her left across each eye, v down it (screen
+        // derivatives are too noisy over the eye's small triangles).
+        let up = normalize(scene.model[1].xyz);
+        let tu = normalize(cross(up, g));
+        let tv = cross(tu, g);
+        let uv = fract(i.uv);
+        let off = (uv - vec2<f32>(select(0.25, 0.75, uv.x > 0.5), EYE_IRIS_V)) * EYE_UV_M;
+        let r2 = min(dot(off, off), EYE_CORNEA_R * EYE_CORNEA_R * 0.99);
+        let dome = normalize(tu * off.x + tv * off.y + g * sqrt(EYE_CORNEA_R * EYE_CORNEA_R - r2));
+        g = normalize(mix(dome, g, smoothstep(EYE_LIMBUS * 0.8, EYE_LIMBUS, sqrt(dot(off, off)))));
+        let rg = reflect(-v, g);
+        let f = fresnel_dielectric(dot(g, v), 1.38);
+        let disc = vec2<f32>(EYE_CATCH_OUTER, EYE_CATCH_INNER);
+        let catch_ = scene.key_col.rgb * smoothstep(disc.x, disc.y, dot(rg, normalize(scene.key_dir.xyz))) * key_shadow
+            + scene.fill_col.rgb * smoothstep(disc.x, disc.y, dot(rg, normalize(scene.fill_dir.xyz)))
+            + scene.front_col.rgb * smoothstep(disc.x, disc.y, dot(rg, normalize(scene.front_dir.xyz)));
+        lit += (mix(scene.ground.rgb, scene.sky.rgb, rg.y * 0.5 + 0.5) + catch_ * EYE_CATCH_GAIN) * f;
     }
     var rgb = aces(lit * scene.params.x);
     if (scene.look.x > 0.5) { rgb = display(lit * scene.params.x); }
