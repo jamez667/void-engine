@@ -310,3 +310,8 @@ required-features = ["character-pack"]
 [[example]]
 name = "vchar_repad"
 required-features = ["character-pack"]
+
+# Add per-material roughness maps to an already packed .vchar.
+[[example]]
+name = "vchar_rough"
+required-features = ["character-pack"]

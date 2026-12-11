@@ -284,7 +284,7 @@ impl CharacterGpu {
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
             compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
         });
-        let hair = HairSim::new(device, c, &scene, &bones, &pos_work);
+        let hair = HairSim::new(device, c, &scene, &bones);
         gpu_bytes += hair.bytes;
         let morph_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char morph params"), size: MORPH_STRIDE * c.morphs.len().max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 

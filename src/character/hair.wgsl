@@ -1,24 +1,25 @@
-// Hair physics (hair_sim.rs): one 60 Hz step is cs_predict then ITERS
-// passes of cs_solve, ping-ponging the particles between buffers a and b.
+// Hair physics (hair_sim.rs): one 60 Hz step is one workgroup of cs_step.
+// Every particle moves on under its momentum and gravity, then the strands
+// are settled level by level from the roots out: each particle back at its
+// rest length from the one it hangs from, bent a little toward its rest
+// angle there, and out of the colliders.
 
 struct Particle {
-    rest: vec4<f32>,   // xyz bind position, w distance along the hair from the scalp (0: root)
-    body: vec4<f32>,   // xyz nearest body point (bind), w closest it may come (< -1: none)
-    bnrm: vec4<f32>,   // xyz that point's normal (bind), w its vertex (bits)
-    bskin: vec4<u32>,  // its joints (u16 pairs), weights (unorm8x4); w neighbours first << 5 | count
+    rest: vec4<f32>,  // xyz bind position, w distance along the hair from the scalp (0: root)
+    link: vec4<u32>,  // x the particle it hangs from (NONE: a root), zw how near each body shape's middle it may go
 };
 
 struct Sim {
     head: u32,
     count: u32,
     reset: u32,
-    _pad: u32,
-    // The pull back to rest per step at the loosest, and momentum kept per step.
-    k_tip: f32,
+    // Strand levels in `levels` (level 0 the roots).
+    levels: u32,
+    // The bend back toward rest per step at the loosest, and momentum kept per step.
+    bend_tip: f32,
     damp: f32,
-    // How much a tie resists being pushed shorter (1: as much as stretching).
-    slack: f32,
-    // How far along the hair (metres) the pull eases from 1 to k_tip.
+    // The bend at the roots, and how far along the hair (metres) it eases to bend_tip.
+    bend_root: f32,
     loose_at: f32,
     // Moving air (m/s^2 at the loosest) and the sim's clock (seconds).
     air: f32,
@@ -28,6 +29,11 @@ struct Sim {
     still: f32,
     // Capsules in `caps` to keep out of (her hands, say).
     ncaps: u32,
+    // Ellipsoids in `body`; how much of gravity the rest shape already holds.
+    nbody: u32,
+    hold: f32,
+    _p0: u32,
+    _p1: u32,
 };
 
 // Each capsule two entries: xyz one end and w its radius, xyz the other end.
@@ -36,115 +42,167 @@ struct Caps { c: array<vec4<f32>, 128> };
 struct Model { m: mat4x4<f32> };
 
 @group(0) @binding(0) var<storage, read> parts: array<Particle>;
-@group(0) @binding(1) var<storage, read> ties: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> levels: array<u32>;
 @group(0) @binding(2) var<storage, read> bones: array<mat4x4<f32>>;
 @group(0) @binding(3) var<uniform> model: Model;
 @group(0) @binding(4) var<uniform> sim: Sim;
 // Two per particle: where it was last step, and where the head carries it.
 @group(0) @binding(5) var<storage, read_write> state: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> disp: array<vec4<f32>>;
-// Her vertex positions with this frame's morphs (breathing) applied, unskinned.
-@group(0) @binding(7) var<storage, read> pos: array<f32>;
+@group(0) @binding(7) var<storage, read_write> xs: array<vec4<f32>>;
 @group(0) @binding(8) var<uniform> caps: Caps;
-@group(1) @binding(0) var<storage, read> cur_in: array<vec4<f32>>;
-@group(1) @binding(1) var<storage, read_write> cur_out: array<vec4<f32>>;
+// Her body's shapes, bind space, four entries each: its three axes (as long
+// as its radii; the first's w how far, in radii, its middle runs each way
+// along it: a capsule, or 0 an ellipsoid), then xyz its centre and w the
+// bone carrying it (bits).
+@group(0) @binding(9) var<storage, read> body: array<vec4<f32>>;
+// Each body shape's unit space to world this step, for looking at (HairSim::snapshot).
+@group(0) @binding(10) var<storage, read_write> shapes: array<mat4x4<f32>>;
 
+const NONE: u32 = 0xffffffffu;
+const WG: u32 = 256u;
 // Gravity per step squared (9.8 m/s^2 at 60 Hz).
 const GRAVITY: f32 = 0.00272;
-// How much of each tie's stretch a pass undoes.
-const TIE: f32 = 0.8;
-
-// Further than this from where the head carries it (a teleport, a cut):
-// start from there.
+// The head moved further than this in a step (a teleport, a cut): start over.
 const SNAP: f32 = 0.3;
-// A particle stands for hair this far around it (half a lattice cell),
-// so a thin finger between two particles still moves the hair.
+// A particle stands for hair this far around it.
 const PART_R: f32 = 0.01;
 
-@compute @workgroup_size(64)
-fn cs_predict(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if (i >= sim.count) { return; }
+// This step's body shapes: world to their unit space (radius 1), and back;
+// and their middles' half lengths.
+var<workgroup> to_unit: array<mat4x4<f32>, 32>;
+var<workgroup> to_world: array<mat4x4<f32>, 32>;
+var<workgroup> half: array<f32, 32>;
+
+fn out_of(x: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> vec3<f32> {
+    let ab = b - a;
+    let h = clamp(dot(x - a, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+    let q = a + ab * h;
+    let d = x - q;
+    let l = length(d);
+    if (l < r && l > 1e-6) { return q + d * (r / l); }
+    return x;
+}
+
+fn affine_inverse(m: mat4x4<f32>) -> mat4x4<f32> {
+    let a = m[0].xyz;
+    let b = m[1].xyz;
+    let c = m[2].xyz;
+    let r0 = cross(b, c);
+    let r1 = cross(c, a);
+    let r2 = cross(a, b);
+    let inv = transpose(mat3x3<f32>(r0, r1, r2)) * (1.0 / dot(a, r0));
+    let t = -(inv * m[3].xyz);
+    return mat4x4<f32>(vec4<f32>(inv[0], 0.0), vec4<f32>(inv[1], 0.0), vec4<f32>(inv[2], 0.0), vec4<f32>(t, 1.0));
+}
+
+// v turned the way that takes unit a to unit b.
+fn arc(a: vec3<f32>, b: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let c = dot(a, b);
+    if (c < -0.999) { return v; }
+    let k = cross(a, b);
+    return v * c + cross(k, v) + k * (dot(k, v) / (1.0 + c));
+}
+
+fn integrate(i: u32, m: mat4x4<f32>, g0: vec3<f32>) {
     let p = parts[i];
-    let m = model.m * bones[sim.head];
     let t = (m * vec4<f32>(p.rest.xyz, 1.0)).xyz;
-    var cur = cur_out[i].xyz;
+    var cur = xs[i].xyz;
     var prev = state[i * 2u].xyz;
     var tprev = state[i * 2u + 1u].xyz;
-    if (sim.reset != 0u || distance(cur, t) > SNAP) { cur = t; prev = t; tprev = t; }
-    // The rest drape already hangs under gravity: only the head's tilt from
-    // upright pulls the hair off it.
-    let down = normalize((m * vec4<f32>(0.0, -1.0, 0.0, 0.0)).xyz);
-    let k = mix(1.0, sim.k_tip, smoothstep(0.0, sim.loose_at, p.rest.w));
-    let g = (vec3<f32>(0.0, -1.0, 0.0) - down) * GRAVITY * (1.0 - k);
-    // A faint draught: slow gusts, out of step across her hair.
-    let ph = dot(p.rest.xyz, vec3<f32>(9.0, 5.0, 7.0));
-    let w = vec3<f32>(sin(sim.time * 2.1 + ph) + 0.5 * sin(sim.time * 3.7 + ph * 1.7),
-                      0.3 * sin(sim.time * 2.9 + ph * 0.6),
-                      sin(sim.time * 2.6 + ph * 1.3) + 0.5 * sin(sim.time * 4.3 + ph * 0.4))
-          * (0.6 + 0.4 * sin(sim.time * 0.37));
-    let a = w * sim.air * (1.0 - k) / 3600.0;
-    // Its swing against the head, stilled by friction when slow.
-    let vh = t - tprev;
-    var vr = cur - prev - vh;
-    if (sim.still > 0.0) { vr *= smoothstep(sim.still, 2.0 * sim.still, length(vr)); }
-    let next = mix(cur + (vh + vr) * sim.damp + g + a, t, k);
+    if (sim.reset != 0u || distance(t, tprev) > SNAP) { cur = t; prev = t; tprev = t; }
+    var next = t;
+    if (p.link.x != NONE) {
+        let s = smoothstep(0.0, sim.loose_at, p.rest.w);
+        // A faint draught: slow gusts, out of step across her hair.
+        let ph = dot(p.rest.xyz, vec3<f32>(9.0, 5.0, 7.0));
+        let w = vec3<f32>(sin(sim.time * 2.1 + ph) + 0.5 * sin(sim.time * 3.7 + ph * 1.7),
+                          0.3 * sin(sim.time * 2.9 + ph * 0.6),
+                          sin(sim.time * 2.6 + ph * 1.3) + 0.5 * sin(sim.time * 4.3 + ph * 0.4))
+              * (0.6 + 0.4 * sin(sim.time * 0.37));
+        let a = w * sim.air * s / 3600.0;
+        // Carried with the head, plus its own swing, stilled by friction when slow.
+        let vh = t - tprev;
+        var vr = cur - prev - vh;
+        if (sim.still > 0.0) { vr *= smoothstep(sim.still, 2.0 * sim.still, length(vr)); }
+        next = cur + vh + vr * sim.damp + g0 + a;
+    }
     state[i * 2u] = vec4<f32>(cur, 1.0);
     state[i * 2u + 1u] = vec4<f32>(t, 1.0);
-    cur_out[i] = vec4<f32>(next, 1.0);
+    xs[i] = vec4<f32>(next, 1.0);
 }
 
-fn skin(s: vec4<u32>) -> mat4x4<f32> {
-    let w = unpack4x8unorm(s.z);
-    return bones[s.x & 0xffffu] * w.x + bones[s.x >> 16u] * w.y + bones[s.y & 0xffffu] * w.z + bones[s.y >> 16u] * w.w;
-}
-
-@compute @workgroup_size(64)
-fn cs_solve(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if (i >= sim.count) { return; }
+fn settle(i: u32, m: mat4x4<f32>) {
     let p = parts[i];
-    let t = state[i * 2u + 1u].xyz;
-    var x = cur_in[i].xyz;
-    if (p.rest.w <= 0.001) {
-        x = t;
-    } else {
-        // Back toward each neighbour's rest distance, averaged (Jacobi).
-        var corr = vec3<f32>(0.0);
-        let first = p.bskin.w >> 5u;
-        let n = p.bskin.w & 31u;
-        for (var k = 0u; k < n; k++) {
-            let e = ties[first + k];
-            let d = x - cur_in[e.x].xyz;
-            let l = length(d);
-            // Hair doesn't stretch but bends and bunches freely: a tie pushed
-            // shorter than its rest length gives most of the way.
-            let r = bitcast<f32>(e.y);
-            if (l > 1e-6) { corr += d * ((r - l) / l) * select(0.5, 0.5 * sim.slack, l < r); }
-        }
-        if (n > 0u) { x += corr / f32(n) * TIE; }
-        // Out of the capsules (a hand through her hair pushes it aside).
-        for (var c = 0u; c < sim.ncaps; c++) {
-            let a = caps.c[c * 2u];
-            let b = caps.c[c * 2u + 1u].xyz;
-            let ab = b - a.xyz;
-            let h = clamp(dot(x - a.xyz, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
-            let q = a.xyz + ab * h;
-            let d = x - q;
-            let l = length(d);
-            let r = a.w + PART_R;
-            if (l < r && l > 1e-6) { x = q + d * (r / l); }
-        }
-        // Out of the body: no nearer its surface than it may come.
-        if (p.body.w > -1.0) {
-            let mb = model.m * skin(p.bskin);
-            let v = bitcast<u32>(p.bnrm.w) * 3u;
-            let b = (mb * vec4<f32>(pos[v], pos[v + 1u], pos[v + 2u], 1.0)).xyz;
-            let nb = normalize((mb * vec4<f32>(p.bnrm.xyz, 0.0)).xyz);
-            let h = dot(x - b, nb);
-            if (h < p.body.w) { x += nb * (p.body.w - h); }
-        }
+    let pi = p.link.x;
+    let pp = parts[pi];
+    let xp = xs[pi].xyz;
+    let seg = (m * vec4<f32>(p.rest.xyz - pp.rest.xyz, 0.0)).xyz;
+    let len = length(seg);
+    if (len < 1e-6) { xs[i] = vec4<f32>(xp, 1.0); return; }
+    // Its rest angle at the joint: the rest link, turned as the link above
+    // it has turned (at a root, as the head has).
+    var want = seg / len;
+    let gi = pp.link.x;
+    if (gi != NONE) {
+        let ar = (m * vec4<f32>(pp.rest.xyz - parts[gi].rest.xyz, 0.0)).xyz;
+        let ac = xp - xs[gi].xyz;
+        if (dot(ar, ar) > 1e-12 && dot(ac, ac) > 1e-12) { want = normalize(arc(normalize(ar), normalize(ac), want)); }
     }
-    cur_out[i] = vec4<f32>(x, 1.0);
-    disp[i] = vec4<f32>(x - t, 0.0);
+    var x = xs[i].xyz;
+    let d = x - xp;
+    let l = length(d);
+    var dir = want;
+    if (l > 1e-6) {
+        let k = mix(sim.bend_root, sim.bend_tip, smoothstep(0.0, sim.loose_at, p.rest.w));
+        let b = mix(d / l, want, k);
+        if (dot(b, b) > 1e-8) { dir = normalize(b); }
+    }
+    x = xp + dir * len;
+    for (var c = 0u; c < sim.nbody; c++) {
+        // How near its middle this particle may go (see hair_sim.rs).
+        let word = select(p.link.z, p.link.w, c >= 8u);
+        let keep = f32((word >> (4u * (c % 8u))) & 15u) / 15.0;
+        let u = (to_unit[c] * vec4<f32>(x, 1.0)).xyz;
+        let mid = vec3<f32>(clamp(u.x, -half[c], half[c]), 0.0, 0.0);
+        let l = length(u - mid);
+        if (l < keep && l > 1e-6) { x = (to_world[c] * vec4<f32>(mid + (u - mid) * (keep / l), 1.0)).xyz; }
+    }
+    for (var c = 0u; c < sim.ncaps; c++) {
+        let a = caps.c[c * 2u];
+        x = out_of(x, a.xyz, caps.c[c * 2u + 1u].xyz, a.w + PART_R);
+    }
+    xs[i] = vec4<f32>(x, 1.0);
+}
+
+@compute @workgroup_size(256)
+fn cs_step(@builtin(local_invocation_index) li: u32) {
+    let m = model.m * bones[sim.head];
+    if (li < sim.nbody) {
+        let c = body[li * 4u + 3u];
+        let e = mat4x4<f32>(vec4<f32>(body[li * 4u].xyz, 0.0), vec4<f32>(body[li * 4u + 1u].xyz, 0.0),
+                            vec4<f32>(body[li * 4u + 2u].xyz, 0.0), vec4<f32>(c.xyz, 1.0));
+        let w = model.m * bones[bitcast<u32>(c.w)] * e;
+        to_world[li] = w;
+        to_unit[li] = affine_inverse(w);
+        half[li] = body[li * 4u].w;
+        shapes[li] = w;
+    }
+    workgroupBarrier();
+    // Gravity, less what the rest shape already hangs under as the head carries it.
+    let sc = length(model.m[0].xyz);
+    let down = normalize((m * vec4<f32>(0.0, -1.0, 0.0, 0.0)).xyz);
+    let g0 = (vec3<f32>(0.0, -1.0, 0.0) - down * sim.hold) * GRAVITY * sc;
+    for (var i = li; i < sim.count; i += WG) { integrate(i, m, g0); }
+    storageBarrier();
+    workgroupBarrier();
+    for (var lv = 1u; lv < sim.levels; lv++) {
+        let e = levels[lv + 1u];
+        for (var i = levels[lv] + li; i < e; i += WG) { settle(i, m); }
+        storageBarrier();
+        workgroupBarrier();
+    }
+    for (var i = li; i < sim.count; i += WG) {
+        disp[i] = vec4<f32>(xs[i].xyz - state[i * 2u + 1u].xyz, 0.0);
+    }
 }
