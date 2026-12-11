@@ -125,6 +125,8 @@ pub struct Character {
     /// Smoothed look direction, model space (the head turns, it doesn't snap).
     look_dir: Option<Vec3>,
     look_bones: [Option<usize>; 4], // neck, head, eye.L, eye.R
+    /// The upper neck bone (Genesis 9's `neck-1`), which shares the look's bend with `neck`.
+    look_neck2: Option<usize>,
     idle: Option<Anim>,
     squat_anim: Option<Anim>,
     /// Every clip, for [`Character::play`].
@@ -178,6 +180,7 @@ impl Character {
             look_w: 0.0,
             look_dir: None,
             look_bones: [skel.find("neck"), skel.find("head"), skel.find("eye.L"), skel.find("eye.R")],
+            look_neck2: skel.find("neck-1"),
             idle: anim("idle"),
             squat_anim: anim("squat"),
             clips: c.clips.iter().map(|k| Anim::from_clip(k, skel.len())).collect(),
@@ -414,8 +417,11 @@ impl Character {
             if a < 1e-4 || axis.length_squared() < 1e-10 { return Quat::IDENTITY; }
             Quat::from_axis_angle(axis.normalize(), (a * frac).min(max))
         };
-        if let Some(n) = neck {
-            let d = toward(face(&self.pose, head), want, 0.4 * reach, 0.5);
+        // A person bends the neck to look, not just the skull: each neck bone takes about a third
+        // of the turn (the upper one half of what's left) and the head finishes it.
+        for (n, frac) in [(neck, 0.35), (self.look_neck2, 0.5)] {
+            let Some(n) = n else { continue };
+            let d = toward(face(&self.pose, head), want, frac * reach, 0.45);
             turn(&mut self.pose, n, d);
         }
         let d = toward(face(&self.pose, head), want, reach, 0.8);

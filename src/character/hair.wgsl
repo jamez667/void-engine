@@ -159,14 +159,20 @@ fn settle(i: u32, m: mat4x4<f32>) {
         if (dot(b, b) > 1e-8) { dir = normalize(b); }
     }
     x = xp + dir * len;
-    for (var c = 0u; c < sim.nbody; c++) {
-        // How near its middle this particle may go (see hair_sim.rs).
-        let word = select(p.link.z, p.link.w, c >= 8u);
-        let keep = f32((word >> (4u * (c % 8u))) & 15u) / 15.0;
-        let u = (to_unit[c] * vec4<f32>(x, 1.0)).xyz;
-        let mid = vec3<f32>(clamp(u.x, -half[c], half[c]), 0.0, 0.0);
-        let l = length(u - mid);
-        if (l < keep && l > 1e-6) { x = (to_world[c] * vec4<f32>(mid + (u - mid) * (keep / l), 1.0)).xyz; }
+    // Her shapes overlap (chest into upper chest, shoulder into arm), so pushing out of one can
+    // push into the next: go round again until a round moves nothing, a few rounds at most.
+    for (var round = 0u; round < 4u; round++) {
+        var moved = false;
+        for (var c = 0u; c < sim.nbody; c++) {
+            // How near its middle this particle may go (see hair_sim.rs).
+            let word = select(p.link.z, p.link.w, c >= 8u);
+            let keep = f32((word >> (4u * (c % 8u))) & 15u) / 15.0;
+            let u = (to_unit[c] * vec4<f32>(x, 1.0)).xyz;
+            let mid = vec3<f32>(clamp(u.x, -half[c], half[c]), 0.0, 0.0);
+            let l = length(u - mid);
+            if (l < keep && l > 1e-6) { x = (to_world[c] * vec4<f32>(mid + (u - mid) * (keep / l), 1.0)).xyz; moved = true; }
+        }
+        if (!moved) { break; }
     }
     for (var c = 0u; c < sim.ncaps; c++) {
         let a = caps.c[c * 2u];

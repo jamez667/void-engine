@@ -65,11 +65,12 @@ enum Kind {
 /// Her body's colliders: the bone whose skin each is fitted to (with every
 /// bone under it that isn't one of these; an arm's own skin only), carrying
 /// it; its shape; and how much taller (longer, for a capsule) than the skin
-/// it's made, so a torso's stacked sections overlap without gaps. Each
+/// it's made, so a torso's stacked sections overlap without gaps (the top one
+/// not at all: taller, it rose past her shoulders and held hair off her). Each
 /// shoulder also gets a ball (see [`SHOULDER`]).
 const BODY: [(&str, Kind, f32); 10] = [
-    ("head", Kind::Round, 1.0), ("neck", Kind::Upright, 1.6), ("chest-1", Kind::Round, 1.6), ("chest", Kind::Round, 1.6),
-    ("spine-1", Kind::Round, 1.6), ("spine", Kind::Round, 1.6), ("clavicle.L", Kind::Round, 1.0), ("clavicle.R", Kind::Round, 1.0),
+    ("head", Kind::Round, 1.0), ("neck", Kind::Upright, 1.6), ("chest-1", Kind::Round, 1.0), ("chest", Kind::Round, 1.3),
+    ("spine-1", Kind::Round, 1.3), ("spine", Kind::Round, 1.3), ("clavicle.L", Kind::Round, 1.0), ("clavicle.R", Kind::Round, 1.0),
     ("upper_arm.bend.L", Kind::Along, 1.0), ("upper_arm.bend.R", Kind::Along, 1.0),
 ];
 
@@ -83,8 +84,8 @@ struct Particle {
     /// into [`Built::styles`]), z and w how
     /// close to each body shape's middle it may go: four bits a shape (shape
     /// k in word z + k / 8, bits 4 * (k % 8)), fifteenths of its radius. A
-    /// particle resting partly inside a shape keeps that depth and goes no
-    /// deeper; one resting clear keeps fully out (15); a root ignores them (0).
+    /// particle resting partly inside the head keeps that depth and goes no
+    /// deeper; every other shape keeps it fully out (15); a root ignores them (0).
     link: [u32; 4],
 }
 
@@ -110,8 +111,6 @@ impl BodyShape {
         let u = self.axes.inverse() * (p - self.c);
         (u - Vec3::X * u.x.clamp(-self.half, self.half)).length()
     }
-    /// Whether `p` is clear of it (a particle there wouldn't touch it).
-    fn clear(&self, p: Vec3) -> bool { self.reach(p) >= 1.0 }
 }
 
 struct Built {
@@ -324,7 +323,10 @@ fn build(c: &VChar) -> Option<Built> {
         let mut keep = [0u32; 2];
         if parent[i] != NONE {
             for (k, sh) in body.iter().enumerate().take(MAX_BODY) {
-                let at = sh.reach(p);
+                // Only the head (shape 0) may keep hair partly inside: its scalp hair grows from
+                // under the ball. Every body shape pushes hair fully out, even hair whose rest
+                // pose overlaps it, or that hair just stays sunk in her back and shoulders.
+                let at = if k == 0 { sh.reach(p) } else { 1.0 };
                 keep[k / 8] |= ((at.min(1.0) * 15.0).floor() as u32) << (4 * (k % 8));
             }
         }

@@ -315,3 +315,7 @@ required-features = ["character-pack"]
 [[example]]
 name = "vchar_rough"
 required-features = ["character-pack"]
+
+[[example]]
+name = "hair_test"
+required-features = ["character"]
