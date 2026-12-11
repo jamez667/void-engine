@@ -83,7 +83,10 @@ pub struct Dent {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4], thin: [f32; 4] }
+struct MatU { color: [f32; 4], flags: [u32; 4], iris: [f32; 4], thin: [f32; 4], surf: [f32; 4] }
+
+/// `MatU::surf` until [`CharacterGpu::set_roughness`]: x roughness, below 0 for the stock gloss.
+const SURF_STOCK: [f32; 4] = [-1.0, 0.0, 0.0, 0.0];
 
 /// Lights for the one figure. Defaults: warm key from front-left-above,
 /// cool fill from the right, soft sky.
@@ -392,7 +395,7 @@ impl CharacterGpu {
         let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
-                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4] }),
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: SURF_STOCK }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
             let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
@@ -410,7 +413,7 @@ impl CharacterGpu {
         let plain = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat plain"),
-                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4] }),
+                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: SURF_STOCK }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -594,6 +597,20 @@ impl CharacterGpu {
         let t = [weight.clamp(0.0, 1.0), ior.max(1.0001), roughness.clamp(0.0, 1.0), open.clamp(0.0, 1.0)];
         for (u, name) in self.mat_bufs.iter().zip(&self.mat_names) {
             if matches(name) { queue.write_buffer(u, at, bytemuck::bytes_of(&t)); }
+        }
+    }
+
+    /// Give materials a roughness (0 a mirror, 1 chalk), as Blender's Principled BSDF: `roughness`
+    /// says each material's by name, `None` to leave it. The rougher, the broader and dimmer its
+    /// highlights and the less its edges catch the room, so cotton doesn't take a smooth sheet's
+    /// sheen at its silhouette. Below 0 (the default) is the stock gloss. Skin and eyes keep their
+    /// own. Kept until set again.
+    pub fn set_roughness(&self, queue: &wgpu::Queue, roughness: impl Fn(&str) -> Option<f32>) {
+        let at = std::mem::offset_of!(MatU, surf) as u64;
+        for (u, name) in self.mat_bufs.iter().zip(&self.mat_names) {
+            let Some(r) = roughness(name) else { continue };
+            let s = [if r < 0.0 { -1.0 } else { r.min(1.0) }, 0.0, 0.0, 0.0];
+            queue.write_buffer(u, at, bytemuck::bytes_of(&s));
         }
     }
 

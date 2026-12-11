@@ -43,6 +43,7 @@ struct Material {
     flags: vec4<u32>,      // x flags bits
     iris: vec4<f32>,       // eyes: rgb hue for the iris (base alpha), w how much
     thin: vec4<f32>,       // thin-wall gloss: x weight (0 none), y IOR, z roughness, w open (CharacterGpu::set_thin_wall)
+    surf: vec4<f32>,       // x roughness, below 0 the stock gloss (CharacterGpu::set_roughness)
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera;
@@ -421,6 +422,15 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     // Eyes have no gloss of their own (Blender's Eye: Specular 0): the shine is
     // the moisture film's, below.
     if ((flags & EYE) != 0u) { spec_k = 0.0; }
+    // A roughness of its own (CharacterGpu::set_roughness): Blinn-Phong's exponent for that GGX
+    // roughness, its peak scaled as a normalised lobe's from the stock one (24 at 0.06), so the
+    // rougher it is the broader and dimmer the highlight. 0.5 is about the stock gloss.
+    let rough = select(-1.0, mat.surf.x, !skin && (flags & EYE) == 0u);
+    if (rough >= 0.0) {
+        let a = max(rough * rough, 0.02);
+        gloss = max(2.0 / (a * a) - 2.0, 1.0);
+        spec_k = 0.06 * (gloss + 8.0) / 32.0;
+    }
     // scene.params.w (see CharacterGpu::upload, Lighting::self_shadow): gate
     // the key light itself through the shadow map, so her own nose/brow/chin
     // cast onto her face, unlike the room rig below which only ever shadows
@@ -451,7 +461,10 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     // dielectric's Fresnel, as a uniform world lights everything in
     // Blender: what gives her hair its sheen there.
     let r = reflect(-v, n);
-    let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    // Rough, its edges reflect less (Lagarde's roughness-aware Schlick): a rough
+    // cloth's silhouette doesn't turn to a mirror of the sky as smooth glass's does.
+    let edge = select(1.0, max(1.0 - rough, 0.04), rough >= 0.0);
+    let fres = 0.04 + (edge - 0.04) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
     lit += mix(scene.ground.rgb, scene.sky.rgb, r.y * 0.5 + 0.5) * fres * scene.look.z;
     // Thin wall (CharacterGpu::set_thin_wall), as DAZ's hair shader in
     // Blender: `thin.x` of the surface is a clear sheet whose Fresnel
