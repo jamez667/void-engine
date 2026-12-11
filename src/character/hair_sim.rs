@@ -36,10 +36,16 @@ const BODY_GAP: f32 = 0.003;
 /// Resting closer than this, a particle keeps its rest distance, so hair
 /// lying on her rides her chest as she breathes.
 const RIDE: f32 = 0.015;
-/// The pull back to rest per 60 Hz step at the hair's loosest, and how far
-/// along the hair from the scalp (metres) it eases there from 1 at the roots.
-/// Low and short is loose and bouncy; this settles quickly, swaying a little.
+/// The pull back to rest per 60 Hz step at the hair's loosest, and the
+/// momentum kept per step, unless [`HairSim::set_motion`] says otherwise:
+/// these settle quickly, swaying a little.
 const K_TIP: f32 = 0.08;
+const DAMP: f32 = 0.9;
+/// How much a tie resists being pushed shorter than its rest length (1: as
+/// much as stretching, the block of hair stiff; low lets it bend and bunch).
+const SLACK: f32 = 1.0;
+/// How far along the hair from the scalp (metres) the pull eases from 1 at
+/// the roots to the loosest, unless [`HairSim::set_motion`] says otherwise.
 const LOOSE_AT: f32 = 0.2;
 /// Steps at most per frame (a slow frame runs several), and the passes over
 /// the neighbour ties per step (even, so the result lands back in `a`).
@@ -49,7 +55,8 @@ const ITERS: u32 = 4;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Particle {
-    /// xyz rest (bind) position, w the pull back to it per step (1: a root).
+    /// xyz rest (bind) position, w its distance along the hair from the
+    /// scalp, metres (0: a root).
     rest: [f32; 4],
     /// xyz the nearest body point (bind; the sim reads it morphed, from its
     /// vertex), w how close to it the particle may come along its normal
@@ -64,7 +71,7 @@ struct Particle {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SimU { head: u32, count: u32, reset: u32, _pad: u32 }
+struct SimU { head: u32, count: u32, reset: u32, _pad: u32, k_tip: f32, damp: f32, slack: f32, loose_at: f32, air: f32, time: f32, _c: [f32; 2] }
 
 struct Built {
     parts: Vec<Particle>,
@@ -177,8 +184,8 @@ fn build(c: &VChar) -> Option<Built> {
     let mut parts = Vec::with_capacity(np);
     let mut nbrs = Vec::new();
     for i in 0..np {
-        let t = (depth[i].min(LOOSE_AT) / LOOSE_AT).clamp(0.0, 1.0);
-        let k = if depth[i] < 0.004 { 1.0 } else { 1.0 + (K_TIP - 1.0) * t * t * (3.0 - 2.0 * t) };
+        // Out of reach of any root: as loose as hair gets.
+        let k = if depth[i] < 0.004 { 0.0 } else { depth[i].min(10.0) };
         let p = centroids[i];
         let (bp, bn, bs) = match near[i] {
             Some((v, _)) => {
@@ -233,6 +240,11 @@ struct Sim {
     predict: wgpu::ComputePipeline,
     solve: wgpu::ComputePipeline,
     last: Mutex<Option<Instant>>,
+    /// (k_tip, damp, slack, loose_at), and [`HairSim::set_air`]'s.
+    motion: Mutex<(f32, f32, f32, f32)>,
+    air: Mutex<f32>,
+    /// Seconds simulated, for the air's gusts.
+    time: Mutex<f32>,
 }
 
 pub struct HairSim {
@@ -271,7 +283,7 @@ impl HairSim {
         let bb = buf("hair b", &zeros, st);
         let disp = buf("hair disp", &zeros, st);
         let bind = buf("hair bind", bytemuck::cast_slice(&b.bind), st);
-        let uni = buf("hair sim", bytemuck::bytes_of(&SimU { head: b.head, count: np as u32, reset: 1, _pad: 0 }), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let uni = buf("hair sim", bytemuck::bytes_of(&SimU { head: b.head, count: np as u32, reset: 1, _pad: 0, k_tip: K_TIP, damp: DAMP, slack: SLACK, loose_at: LOOSE_AT, air: 0.0, time: 0.0, _c: [0.0; 2] }), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
 
         let e = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let sb = |read_only| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
@@ -304,8 +316,26 @@ impl HairSim {
         let pipe = |entry_point| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hair sim"), layout: Some(&layout), module: &shader, entry_point, compilation_options: Default::default(), cache: None,
         });
-        let sim = Sim { count: np as u32, head: b.head, uni, g0, ab, ba, predict: pipe("cs_predict"), solve: pipe("cs_solve"), last: Mutex::new(None) };
+        let sim = Sim { count: np as u32, head: b.head, uni, g0, ab, ba, predict: pipe("cs_predict"), solve: pipe("cs_solve"), last: Mutex::new(None), motion: Mutex::new((K_TIP, DAMP, SLACK, LOOSE_AT)), air: Mutex::new(0.0), time: Mutex::new(0.0) };
         HairSim { bind, disp, sim: Some(sim), bytes }
+    }
+
+    /// How the hair moves: the pull back to rest per 60 Hz step at its
+    /// loosest (lower swings slower and further; about 0.01 is a pendulum
+    /// of hair a foot long) and the momentum kept per step (higher swings
+    /// for longer), and how much it resists bunching up (`slack`: 1 as much
+    /// as stretching, which holds the hair stiff as a block; low lets it
+    /// bend like hair), and how far along the hair from the scalp (metres)
+    /// the pull eases to `k_tip` (shorter frees more of it). Defaults 0.08,
+    /// 0.9, 1 and 0.2.
+    pub fn set_motion(&self, k_tip: f32, damp: f32, slack: f32, loose_at: f32) {
+        if let Some(s) = &self.sim { *s.motion.lock().unwrap() = (k_tip.clamp(0.0, 1.0), damp.clamp(0.0, 0.999), slack.clamp(0.0, 1.0), loose_at.max(0.005)); }
+    }
+
+    /// Moving air through the hair: slow gusts, this strong (m/s^2) at its
+    /// loosest and nothing at the roots. Default 0, still.
+    pub fn set_air(&self, air: f32) {
+        if let Some(s) = &self.sim { *s.air.lock().unwrap() = air.max(0.0); }
     }
 
     /// Particles simulated (0 for none).
@@ -322,7 +352,10 @@ impl HairSim {
         let dt = dt.or(since);
         let reset = dt.is_none_or(|d| d > 0.25);
         let steps = if reset { 1 } else { ((dt.unwrap_or(0.0) * 60.0).round() as u32).clamp(1, MAX_STEPS) };
-        queue.write_buffer(&s.uni, 0, bytemuck::bytes_of(&SimU { head: s.head, count: s.count, reset: reset as u32, _pad: 0 }));
+        let (k_tip, damp, slack, loose_at) = *s.motion.lock().unwrap();
+        let air = *s.air.lock().unwrap();
+        let time = { let mut t = s.time.lock().unwrap(); *t = (*t + steps as f32 / 60.0) % 3600.0; *t };
+        queue.write_buffer(&s.uni, 0, bytemuck::bytes_of(&SimU { head: s.head, count: s.count, reset: reset as u32, _pad: 0, k_tip, damp, slack, loose_at, air, time, _c: [0.0; 2] }));
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hair sim"), timestamp_writes: None });
         let wg = s.count.div_ceil(64);
         pass.set_bind_group(0, &s.g0, &[]);

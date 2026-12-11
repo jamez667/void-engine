@@ -2,7 +2,7 @@
 // passes of cs_solve, ping-ponging the particles between buffers a and b.
 
 struct Particle {
-    rest: vec4<f32>,   // xyz bind position, w pull back to it per step (1: root)
+    rest: vec4<f32>,   // xyz bind position, w distance along the hair from the scalp (0: root)
     body: vec4<f32>,   // xyz nearest body point (bind), w closest it may come (< -1: none)
     bnrm: vec4<f32>,   // xyz that point's normal (bind), w its vertex (bits)
     bskin: vec4<u32>,  // its joints (u16 pairs), weights (unorm8x4); w neighbours first << 5 | count
@@ -13,6 +13,18 @@ struct Sim {
     count: u32,
     reset: u32,
     _pad: u32,
+    // The pull back to rest per step at the loosest, and momentum kept per step.
+    k_tip: f32,
+    damp: f32,
+    // How much a tie resists being pushed shorter (1: as much as stretching).
+    slack: f32,
+    // How far along the hair (metres) the pull eases from 1 to k_tip.
+    loose_at: f32,
+    // Moving air (m/s^2 at the loosest) and the sim's clock (seconds).
+    air: f32,
+    time: f32,
+    _c: f32,
+    _d: f32,
 };
 
 struct Model { m: mat4x4<f32> };
@@ -30,8 +42,6 @@ struct Model { m: mat4x4<f32> };
 @group(1) @binding(0) var<storage, read> cur_in: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> cur_out: array<vec4<f32>>;
 
-// Momentum kept per step: low enough that a swing settles in about a second.
-const DAMP: f32 = 0.9;
 // Gravity per step squared (9.8 m/s^2 at 60 Hz).
 const GRAVITY: f32 = 0.00272;
 // How much of each tie's stretch a pass undoes.
@@ -54,8 +64,16 @@ fn cs_predict(@builtin(global_invocation_id) id: vec3<u32>) {
     // The rest drape already hangs under gravity: only the head's tilt from
     // upright pulls the hair off it.
     let down = normalize((m * vec4<f32>(0.0, -1.0, 0.0, 0.0)).xyz);
-    let g = (vec3<f32>(0.0, -1.0, 0.0) - down) * GRAVITY * (1.0 - p.rest.w);
-    let next = mix(cur + (cur - prev) * DAMP + g, t, p.rest.w);
+    let k = mix(1.0, sim.k_tip, smoothstep(0.0, sim.loose_at, p.rest.w));
+    let g = (vec3<f32>(0.0, -1.0, 0.0) - down) * GRAVITY * (1.0 - k);
+    // A faint draught: slow gusts, out of step across her hair.
+    let ph = dot(p.rest.xyz, vec3<f32>(9.0, 5.0, 7.0));
+    let w = vec3<f32>(sin(sim.time * 2.1 + ph) + 0.5 * sin(sim.time * 3.7 + ph * 1.7),
+                      0.3 * sin(sim.time * 2.9 + ph * 0.6),
+                      sin(sim.time * 2.6 + ph * 1.3) + 0.5 * sin(sim.time * 4.3 + ph * 0.4))
+          * (0.6 + 0.4 * sin(sim.time * 0.37));
+    let a = w * sim.air * (1.0 - k) / 3600.0;
+    let next = mix(cur + (cur - prev) * sim.damp + g + a, t, k);
     state[i * 2u] = vec4<f32>(cur, 1.0);
     state[i * 2u + 1u] = vec4<f32>(t, 1.0);
     cur_out[i] = vec4<f32>(next, 1.0);
@@ -73,7 +91,7 @@ fn cs_solve(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = parts[i];
     let t = state[i * 2u + 1u].xyz;
     var x = cur_in[i].xyz;
-    if (p.rest.w >= 0.999) {
+    if (p.rest.w <= 0.001) {
         x = t;
     } else {
         // Back toward each neighbour's rest distance, averaged (Jacobi).
@@ -84,7 +102,10 @@ fn cs_solve(@builtin(global_invocation_id) id: vec3<u32>) {
             let e = ties[first + k];
             let d = x - cur_in[e.x].xyz;
             let l = length(d);
-            if (l > 1e-6) { corr += d * ((bitcast<f32>(e.y) - l) / l) * 0.5; }
+            // Hair doesn't stretch but bends and bunches freely: a tie pushed
+            // shorter than its rest length gives most of the way.
+            let r = bitcast<f32>(e.y);
+            if (l > 1e-6) { corr += d * ((r - l) / l) * select(0.5, 0.5 * sim.slack, l < r); }
         }
         if (n > 0u) { x += corr / f32(n) * TIE; }
         // Out of the body: no nearer its surface than it may come.
