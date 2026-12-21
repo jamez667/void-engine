@@ -1,0 +1,25 @@
+{
+  "doc": "A Mixamo-style FBX (mixamorig:*, or HumanIK Character1_*) onto an MHX/Rigify-style rig (Diffeomorphic DAZ import). Each entry: [rig control, source bone, source bone it points to]; {s}/{S} are the side ('L'/'Left'), {k}/{k1} a finger joint and the next.",
+  "hip": "hip",
+  "source_root": "Hips",
+  "fk_props": ["MhaArmIk_L", "MhaArmIk_R", "MhaLegIk_L", "MhaLegIk_R"],
+  "t_pose_bones": ["LeftArm", "RightArm", "LeftForeArm", "RightForeArm"],
+  "leg_bones": ["LeftUpLeg", "RightUpLeg", "LeftLeg", "RightLeg"],
+  "center": [
+    ["hip", "Hips", null], ["spine", "Spine", "Spine1"], ["spine-1", "Spine1", "Spine2"],
+    ["chest", "Spine1", "Spine2"], ["chest-1", "Spine2", "Neck"],
+    ["neck", "Neck", "Head"], ["neck-1", "Neck", "Head"], ["head", "Head", "HeadTop_End"]
+  ],
+  "sides": [["L", "Left"], ["R", "Right"]],
+  "limbs": [
+    ["clavicle.{s}", "{S}Shoulder", "{S}Arm"], ["upper_arm.fk.{s}", "{S}Arm", "{S}ForeArm"],
+    ["forearm.fk.{s}", "{S}ForeArm", "{S}Hand"], ["hand.fk.{s}", "{S}Hand", "{S}HandMiddle1"],
+    ["thigh.fk.{s}", "{S}UpLeg", "{S}Leg"], ["shin.fk.{s}", "{S}Leg", "{S}Foot"],
+    ["foot.fk.{s}", "{S}Foot", "{S}ToeBase"], ["toe.fk.{s}", "{S}ToeBase", "{S}Toe_End"],
+    ["thumb.0{k}.{s}", "{S}HandThumb{k}", "{S}HandThumb{k1}", [1, 2, 3]],
+    ["f_index.0{k}.{s}", "{S}HandIndex{k}", "{S}HandIndex{k1}", [1, 2, 3]],
+    ["f_middle.0{k}.{s}", "{S}HandMiddle{k}", "{S}HandMiddle{k1}", [1, 2, 3]],
+    ["f_ring.0{k}.{s}", "{S}HandRing{k}", "{S}HandRing{k1}", [1, 2, 3]],
+    ["f_pinky.0{k}.{s}", "{S}HandPinky{k}", "{S}HandPinky{k1}", [1, 2, 3]]
+  ]
+}

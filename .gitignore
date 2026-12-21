@@ -15,3 +15,5 @@ nul
 # Preview renders are artefacts, not sources.
 materials.png
 *.png
+__pycache__/
+*.pyc

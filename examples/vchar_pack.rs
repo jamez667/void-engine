@@ -14,8 +14,10 @@ fn main() -> std::io::Result<()> {
         std::process::exit(2);
     }
     let scale: f32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-    let c = void_engine::character::pack::pack(&PathBuf::from(&args[0]), scale)?;
-    c.save(&PathBuf::from(&args[1]))?;
+    // Textures land in `tex/` beside the output, and unchanged ones are reused from there.
+    let out = std::path::absolute(&args[1])?;
+    let c = void_engine::character::pack::pack_cached(&PathBuf::from(&args[0]), scale, out.parent())?;
+    c.save(&out)?;
     let tex: u64 = c.textures.iter().flat_map(|t| &t.mips).map(|m| m.len() as u64).sum();
     println!(
         "{} verts, {} tris, {} bones, {} morphs, {} clips, {} textures ({:.1} MB), GPU total {:.1} MB",

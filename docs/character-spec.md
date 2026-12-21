@@ -7,23 +7,48 @@ There are two client-only features:
 - `xr`: an OpenXR session rendering through wgpu on Vulkan. It implies `character`.
 - `character-pack` adds the offline packer (`examples/vchar_pack.rs`).
 
+See docs/character-pipeline.md for how a `.vchar` is actually built: the Blender extension and
+the `void` CLI's export/pack/masks/rough stages.
+
 ## Pipeline
 
 ```
 Blender (.blend, Daz/MHX rig)
-  └─ vchar_export.py   (memosy.ai-vr/blender)  -> manifest.json + data.bin
-       └─ vchar_pack   (character-pack)         -> <name>.vchar
-            └─ Character + CharacterGpu         (runtime)
+  └─ tools/blender/void_engine (export)   -> manifest.json + data.bin
+       └─ void char build (character-pack) -> <name>.vchar + tex/*.vtex   (docs/character-pipeline.md)
+            └─ Character + CharacterGpu  (runtime), clips added from *.vclip
 ```
 
-- **Exporter:** writes plain float streams, bone rest matrices, morph deltas, baked clips (`idle`, `squat`) and
-  texture paths. It converts z-up to y-up as (x, z, −y), so the character faces +Z with feet at y = 0.
+- **Exporter:** writes plain float streams, bone rest matrices, morph deltas and texture paths. Clips are
+  baked separately to `.vclip` files (`void_engine.export.write_vclip`), so a mesh change doesn't re-bake them. It
+  can still embed clips in the manifest. It converts z-up to y-up as (x, z, −y), so the character faces +Z with feet at y = 0.
 - **Packer:** does everything that sets the GPU layout:
   - octahedral Snorm16 normals;
   - Unorm16 UVs, with the UDIM tile folded out, so the sampler repeats;
   - 4 × u16 joints and 4 × u8 weights;
   - power-of-two textures within each material's budget, a full mip chain, and BC7 sRGB base / BC5 normal
     encoding. Packed `_MRO` maps are never treated as normals.
+  - Textures encode in parallel. The packer reuses the ones already in `tex/` beside its output
+    (`pack_cached`) when a texture's dedupe key, source files (size and mtime), padded UV islands, encode flags
+    and `PACK_TEX_VERSION` all match. The cache index is `tex/.cache/<key hash>`, holding the `.vtex` path.
+- **Exporter contract** (`pack.rs`): `manifest.json` holds `streams` (`pos`, `nrm`, `uv`, `joints`, `weights`,
+  as `[offset, bytes]` into `data.bin`), `submeshes` (`material`, `indices`), `materials` (`name`, `budget`,
+  `mode`, `base`, `alpha`, `alpha_scale`, `normal`, `rough`, `color`), `bones` (`name`, `parent`, `rest`),
+  `morphs` (`name`, `index`, `delta`) and an optional `clips` (`name`, `fps`, `frames`, `data`).
+
+## Files
+
+- **`.vchar`:** `VCHR`, then a version. Version 1 has no roughness maps. Version 2 holds the textures inline;
+  `VChar::write` still writes it to a plain stream. Version 3 (`VChar::save`) lists them as paths relative to
+  itself, `tex/<fnv64 of the file>.vtex`, and `VChar::load` reads them back in, so in memory every version is
+  the same. A save writes only the `.vtex` files that aren't there yet and never deletes old ones.
+- **`.vtex`** (`character::tex`): `VTEX`, u32 version 1, then a version 2 `.vchar`'s texture record:
+  `[format, width, height]`, mip count, each mip length-prefixed.
+- **`.vclip`** (`character::clip`): u32 header length, JSON `{name, fps, frames, bones[, speed]}`, then
+  `frames × bones × 10` f32 (each bone's local translation xyz, rotation xyzw, scale xyz).
+  `Character::add_clip_file` matches tracks to bones by name. A clip named `idle` or `squat` also becomes the
+  idle loop or squat track. Load `idle` first, since other clips fill missing tracks from its first frame.
+- `examples/vchar_split.rs` moves an older `.vchar`'s clips to `.vclip` files and its textures to `tex/`.
 
 ## Runtime (`character`)
 

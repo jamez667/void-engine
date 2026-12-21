@@ -1,0 +1,12 @@
+schema_version = "1.0.0"
+id = "void_engine"
+version = "0.1.0"
+name = "Void Engine"
+tagline = "Export rigged characters to void_engine's .vchar"
+maintainer = "void_engine"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Writes character exports and runs background Blender builds"
