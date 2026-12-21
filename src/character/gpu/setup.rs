@@ -54,10 +54,21 @@ pub struct CharacterGpuOpts {
     /// the sim is simply never built, the same path an asset with no hair
     /// at all already takes.
     pub hair_sim: bool,
+    /// Build and keep lighting her from a real shadow map. When `false`, the
+    /// map shrinks to 1x1 and is cleared once, at setup, to the far plane
+    /// (`1.0`): every comparison-sampler tap then reads "no occluder", i.e.
+    /// fully lit, so a caller that also skips calling
+    /// [`CharacterGpu::shadow_pass`]/[`CharacterGpu::draw_shadow`] each frame
+    /// gets fixed, shadowless lighting with no per-frame shadow pass and no
+    /// `SHADOW_SIZE`² allocation — for a tile GPU (mobile) where a live
+    /// shadow map isn't worth its cost. Desktop is unaffected: this defaults
+    /// to `true`, and `new` (which every existing caller still uses) doesn't
+    /// expose it.
+    pub shadows: bool,
 }
 
 impl Default for CharacterGpuOpts {
-    fn default() -> Self { Self { hair_sim: true } }
+    fn default() -> Self { Self { hair_sim: true, shadows: true } }
 }
 
 impl CharacterGpu {
@@ -105,13 +116,31 @@ impl CharacterGpu {
         let cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char cam"), size: CAM_STRIDE * MAX_VIEWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scene = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char scene"), size: (std::mem::size_of::<SceneU>() + DENTS_SIZE) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let lights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char lights"), size: std::mem::size_of::<LightsU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // No live shadow map when `opts.shadows` is off: a 1x1 texture, cleared once below to the
+        // far plane so every comparison-sampler tap reads "no occluder" (fully lit), instead of
+        // the full `SHADOW_SIZE`² allocation a caller that never renders into it wouldn't use.
+        let shadow_size = if opts.shadows { SHADOW_SIZE } else { 1 };
         let shadow_view = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("char shadow map"),
-            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         }).create_view(&Default::default());
-        gpu_bytes += SHADOW_SIZE as u64 * SHADOW_SIZE as u64 * 4;
+        gpu_bytes += shadow_size as u64 * shadow_size as u64 * 4;
+        if !opts.shadows {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("char shadow clear") });
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("char shadow clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None,
+            });
+            queue.submit(Some(enc.finish()));
+        }
         // Comparison sampler: hardware PCF, four taps blended per sample.
         let shadow_smp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("char shadow"),
@@ -420,5 +449,40 @@ mod tests {
         assert_eq!(tex_format(TexFormat::Astc4x4Unorm), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm });
         assert_eq!(tex_format(TexFormat::Rgba8Srgb), wgpu::TextureFormat::Rgba8UnormSrgb);
         assert_eq!(tex_format(TexFormat::Rgba8Unorm), wgpu::TextureFormat::Rgba8Unorm);
+    }
+
+    #[test]
+    fn character_gpu_opts_default_keeps_shadows_on() {
+        assert!(CharacterGpuOpts::default().shadows);
+    }
+
+    /// Headless device, skipped (not failed) when no adapter is available — same convention as
+    /// `tests/materials_render.rs`, so CI without a GPU stays green.
+    fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+        pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor { label: Some("char gpu opts test"), required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::default() },
+            None,
+        )).ok()
+    }
+
+    /// `shadows: false` builds without a live shadow map and without crashing — the path a
+    /// real device (`new_with`'s shadow texture shrink + one-time clear) must take without a
+    /// panic or a validation error for the mobile head to use it at all.
+    #[test]
+    fn character_gpu_builds_with_shadows_off() {
+        let Some((device, queue)) = headless_device() else { return };
+        let c = VChar::default();
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false });
+    }
+
+    /// The default path (`shadows: true`, same as plain `new`) still builds, so this option
+    /// can't have broken desktop's real shadow map.
+    #[test]
+    fn character_gpu_builds_with_shadows_on() {
+        let Some((device, queue)) = headless_device() else { return };
+        let c = VChar::default();
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts::default());
     }
 }
