@@ -11,19 +11,22 @@ edition = "2021"
 # is what makes the README's "headless consumers" claim actually true —
 # before this, `default-features = false` still built wgpu.
 wgpu = { version = "22", optional = true }
-# `winit` stays unconditional, deliberately. It supplies `KeyCode` and
-# `MouseButton`, which `input`/`keybinds` use as plain data — a `KeyCode` is
-# a field-less enum used as a bitset index, with no window attached — and a
-# server that replays recorded input, or reloads a player's keybinds, still
-# needs to name keys. Gating it would mean either duplicating that enum or
-# making `input` client-only, and a headless replay harness genuinely wants
-# it. It is pure Rust and opens nothing on its own: the OS windowing
-# libraries are loaded by creating a window, which a server never does.
-winit = "0.30"
+# `winit` is behind the `window` feature (on by default alongside `client`).
+# `input`/`keybinds` use `KeyCode`/`MouseButton` as plain data — a `KeyCode`
+# is a field-less enum used as a bitset index, with no window attached — and
+# `input` is compiled in every build, including a headless replay harness and
+# the Android `character`-only build (neither of which can carry winit: on
+# Android, winit pulls in `android-activity`, which needs this crate to pick
+# a host-activity backend it has no business choosing for a consumer that
+# never opens a window). With `window` off, `input::keycode_shim` stands in
+# for these two types instead — see `src/input/mod.rs`.
+winit = { version = "0.30", optional = true }
 # `character-pack`: turns a Blender export into a .vchar (BC7/BC5 textures, packed vertices).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"], optional = true }
 intel_tex_2 = { version = "0.5", optional = true }
 serde_json = { version = "1", optional = true }
+# `character-pack`: `<char>.void.toml`, the character pipeline's config (docs/character-pipeline.md).
+toml = { version = "0.8", default-features = false, features = ["parse"], optional = true }
 # `xr`: OpenXR session on a Vulkan device shared with wgpu.
 openxr = { version = "0.19", optional = true }   # loads openxr_loader.dll at runtime
 ash = { version = "0.38", optional = true }
@@ -91,13 +94,25 @@ refinery = { version = "0.9", default-features = false, features = ["tokio-postg
 # `default-features = false`; that keeps `rodio` (and thus `alsa-sys`, which
 # needs pkg-config and libasound2-dev) out of headless Docker images
 # entirely. Clients opt back in with `features = ["audio"]`.
-default = ["audio", "client"]
+default = ["audio", "client", "window"]
 audio = ["dep:rodio"]
 
-# The windowed client: renderer, immediate-mode UI, fx, bitmap text, the
-# winit event loop, and `ClientApp`/`run`. Off means a headless build —
-# `App` + `run_headless` over a `Timestep`, with no GPU and no window.
+# The GPU client: `wgpu`, the renderer's device-facing pieces (batching,
+# cameras, the 3D pipeline), `fx` and bitmap text. Off means a headless
+# build — `App` + `run_headless` over a `Timestep`, with no GPU at all.
 client = ["dep:wgpu"]
+
+# A window on top of `client`: winit, the windowed half of the renderer
+# (`GpuContext`/`Renderer`), the immediate-mode UI, and the winit event loop
+# behind `ClientApp`/`run`. Deliberately not implied by `client`,
+# `render3d`, `character` or `xr` — a consumer that draws through its own
+# host surface, with no event loop of its own, needs none of this. The
+# Android build of `CharacterGpu` (PowerVR/Vulkan, hosted by an Android
+# Activity the engine does not own) is exactly that: it takes `client` for
+# `wgpu` and `character` for the pipeline, and leaves `window` off so winit
+# (and the `android-activity` backend it would otherwise pull in) is never
+# linked.
+window = ["dep:winit", "client"]
 
 # The 3D render path: `Vertex3D`, `Mesh3D`, and the pipeline and shader
 # that draw them. Phase 2 of `docs/3d-spec.md`.
@@ -121,9 +136,9 @@ render3d = ["client"]
 # One skinned, morphed character, drawn by its own small pipeline: packed
 # vertices, BC7/BC5 textures, GPU skinning, morphs by compute, spring bones.
 # Built for a single high-resolution figure in VR on a tight VRAM budget.
-character = ["client"]
+character = ["client", "dep:serde_json"]
 # The offline half: Blender export (manifest.json + data.bin) -> .vchar.
-character-pack = ["character", "dep:image", "dep:intel_tex_2", "dep:serde_json"]
+character-pack = ["character", "dep:image", "dep:intel_tex_2", "dep:serde_json", "dep:toml"]
 # OpenXR stereo on top of `character` (Vulkan only).
 xr = ["character", "dep:openxr", "dep:ash", "dep:wgpu-hal"]
 
@@ -223,6 +238,11 @@ pollster = "0.4"
 bytemuck = "1"
 bcdec_rs = "0.2"   # examples/vchar_repad.rs: decodes a packed texture's top level
 
+# `void char build <cfg.toml>`: the whole character pipeline (docs/character-pipeline.md).
+[[bin]]
+name = "void"
+required-features = ["character-pack"]
+
 # Hot-path regression guards. `harness = false` because these are budget
 # assertions with a plain main(), not libtest micro-benchmarks; the same
 # budgets are also enforced as #[test] so plain `cargo test` catches a
@@ -305,6 +325,11 @@ required-features = ["render3d"]
 [[example]]
 name = "vchar_pack"
 required-features = ["character-pack"]
+
+# Move a .vchar's clips to .vclip files and its textures to tex/*.vtex (version 3).
+[[example]]
+name = "vchar_split"
+required-features = ["character"]
 
 # Pad an already packed .vchar's UV islands (pack::repad) without re-exporting it.
 [[example]]

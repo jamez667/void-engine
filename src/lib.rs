@@ -4,8 +4,21 @@
 //! # Client and headless builds
 //!
 //! The `client` feature (on by default) carries everything that needs a
-//! window or a GPU: the renderer, the immediate-mode UI, `fx`, bitmap text,
-//! and the winit event loop behind `run`. A dedicated server turns it off:
+//! GPU: the renderer's GPU-facing pieces (batching, cameras, the 3D
+//! pipeline), `fx`, and bitmap text. The `window` feature (also on by
+//! default, and layered on top of `client`) adds everything that also needs
+//! an actual OS window: winit itself, the windowed half of the renderer
+//! (`Renderer`/`GpuContext`), the immediate-mode UI, and the winit event
+//! loop behind `run`. A build that wants the GPU but not a window — the
+//! `character` feature's `CharacterGpu`, which draws into whatever device
+//! and target it is handed, is the example — turns `window` off without
+//! losing `client`:
+//!
+//! ```toml
+//! void_engine = { version = "0.1", default-features = false, features = ["character"] }
+//! ```
+//!
+//! A dedicated server turns both off:
 //!
 //! ```toml
 //! void_engine = { version = "0.1", default-features = false }
@@ -15,7 +28,7 @@
 //! the whole simulation surface — [`World`], `collision`, `pathfind`,
 //! `terrain`, `physics`, `time`, `rng`, `sector`, `tilegrid` and (with the
 //! `net` feature) `net`. Game logic written against [`App`] compiles into
-//! both; only `ClientApp` needs the GPU.
+//! both; only `ClientApp` needs the GPU, and only `run` needs a window.
 
 /// A read-only operator status page over HTTP — the `admin` feature.
 ///
@@ -97,8 +110,10 @@ pub mod terrain;
 pub mod tile_collide;
 pub mod tilegrid;
 pub mod time;
-/// Immediate-mode UI widgets, drawn into a `Batch` — client-only.
-#[cfg(feature = "client")]
+/// Immediate-mode UI widgets, drawn into a `Batch` — client-only, and needs
+/// a window (it takes key/mouse input as winit types directly; see the
+/// `window` feature).
+#[cfg(all(feature = "client", feature = "window"))]
 pub mod ui;
 pub mod util;
 /// Blocky voxel volumes: the rock under a heightfield, which can hold a
@@ -116,11 +131,11 @@ pub mod xr;
 
 pub use app::{App, SimCtx};
 pub use app_headless::{Exit, HeadlessConfig, TickHealth, run_headless, run_headless_with};
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 pub use app::{ClientApp, run};
 pub use ecs::{EntityId, World};
 pub use input::InputState;
 pub use perf::PerfSnapshot;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 pub use renderer::Renderer;
 pub use math::*;

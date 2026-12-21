@@ -4,12 +4,22 @@
 //! textures' own block compression. Vertex streams are already in their GPU
 //! layout ([`PackedVertex`]), textures already BC7/BC5 with every mip, so a
 //! load is a read plus a handful of `write_buffer`/`write_texture` calls.
+//!
+//! Version 3 ([`VChar::save`]) keeps the textures out of the file: it lists
+//! `.vtex` paths relative to itself ([`super::tex`]), so a re-pack rewrites
+//! only the textures that changed. In memory nothing differs, and
+//! [`VChar::write`] to a plain stream still holds them inline (version 2).
 
 use std::io::{self, Read, Write};
+use std::path::Path;
+
+use super::tex;
 
 pub const MAGIC: &[u8; 4] = b"VCHR";
 /// 2 added each material's roughness map; version 1 files still load (no map).
 pub const VERSION: u32 = 2;
+/// Textures as `.vtex` paths beside the file instead of inline.
+pub const VERSION_SPLIT: u32 = 3;
 
 /// Everything but the position, 20 bytes. Positions live in their own
 /// stream because morphs rewrite them every frame.
@@ -50,11 +60,41 @@ pub enum TexFormat {
     Bc5 = 1,
     /// One channel (per-texel roughness), 8 bytes a 4x4 block.
     Bc4 = 2,
+    /// RGBA, sRGB colour — the mobile/PowerVR counterpart to [`Self::Bc7Srgb`]
+    /// (no BC texture compression on Android; see `CharacterGpu::required_features`).
+    Astc4x4Srgb = 3,
+    /// Linear RGBA (normals/masks) — the mobile counterpart to [`Self::Bc5`]/[`Self::Bc4`].
+    Astc4x4Unorm = 4,
+    /// Uncompressed sRGB colour fallback, for a device with neither BC nor ASTC.
+    Rgba8Srgb = 5,
+    /// Uncompressed linear fallback (normals/masks), for a device with neither BC nor ASTC.
+    Rgba8Unorm = 6,
 }
 
 impl TexFormat {
-    /// Bytes of one 4x4 block.
-    pub fn block_bytes(self) -> u32 { if self == TexFormat::Bc4 { 8 } else { 16 } }
+    /// Bytes of one block: 8 for a BC4 4x4 block, 16 for every other block
+    /// format here (BC5, BC7, both ASTC 4x4 variants), 4 for one RGBA8
+    /// texel (its "block" is a single texel).
+    pub fn block_bytes(self) -> u32 {
+        match self {
+            TexFormat::Bc4 => 8,
+            TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => 4,
+            TexFormat::Bc7Srgb | TexFormat::Bc5
+            | TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm => 16,
+        }
+    }
+
+    /// Texels along one side of a block: 4 for every block-compressed
+    /// format here (BC and ASTC are both 4x4), 1 for the uncompressed RGBA8
+    /// fallbacks. Mip sizes and `write_texture`'s row/image strides are
+    /// computed in units of this, not a hardcoded 4, so both kinds share
+    /// the same math.
+    pub fn block_dim(self) -> u32 {
+        match self {
+            TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => 1,
+            _ => 4,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -132,9 +172,13 @@ fn rpod<T: bytemuck::Pod + bytemuck::Zeroable + Clone>(r: &mut impl Read) -> io:
 }
 
 impl VChar {
-    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
+    /// Version 2, textures inline.
+    pub fn write(&self, w: &mut impl Write) -> io::Result<()> { self.write_with(w, None) }
+
+    /// With `tex`, version 3: those paths in place of the textures.
+    fn write_with(&self, w: &mut impl Write, tex: Option<&[String]>) -> io::Result<()> {
         w.write_all(MAGIC)?;
-        w32(w, VERSION)?;
+        w32(w, if tex.is_some() { VERSION_SPLIT } else { VERSION })?;
         wpod(w, &self.positions)?;
         wpod(w, &self.vertices)?;
         wpod(w, &self.indices)?;
@@ -148,10 +192,9 @@ impl VChar {
             w32(w, m.flags)?;
         }
         w32(w, self.textures.len() as u32)?;
-        for t in &self.textures {
-            wpod(w, &[t.format as u32, t.width, t.height])?;
-            w32(w, t.mips.len() as u32)?;
-            for m in &t.mips { wpod(w, m)?; }
+        match tex {
+            Some(paths) => for p in paths { wstr(w, p)?; },
+            None => for t in &self.textures { tex::write_record(w, t)?; },
         }
         w32(w, self.bones.len() as u32)?;
         for b in &self.bones {
@@ -171,13 +214,17 @@ impl VChar {
         Ok(())
     }
 
-    pub fn read(r: &mut impl Read) -> io::Result<Self> {
+    /// A version 1 or 2 file (textures inline); [`VChar::load`] reads version 3 too.
+    pub fn read(r: &mut impl Read) -> io::Result<Self> { Self::read_in(r, None) }
+
+    /// `root`: the folder a version 3 file's texture paths are relative to.
+    fn read_in(r: &mut impl Read, root: Option<&Path>) -> io::Result<Self> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         let mut magic = [0; 4];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC { return Err(bad("not a .vchar")); }
         let version = r32(r)?;
-        if version != 1 && version != VERSION { return Err(bad("unsupported .vchar version")); }
+        if !(1..=VERSION_SPLIT).contains(&version) { return Err(bad("unsupported .vchar version")); }
         let mut c = VChar { positions: rpod(r)?, vertices: rpod(r)?, indices: rpod(r)?, ..Default::default() };
         for _ in 0..r32(r)? {
             let s: Vec<u32> = rpod(r)?;
@@ -191,12 +238,13 @@ impl VChar {
             c.materials.push(Material { name, base_tex: t[0], normal_tex: t[1], rough_tex: if version >= 2 { t[2] } else { -1 }, color: [col[0], col[1], col[2], col[3]], flags });
         }
         for _ in 0..r32(r)? {
-            let h: Vec<u32> = rpod(r)?;
-            let format = match h[0] { 1 => TexFormat::Bc5, 2 => TexFormat::Bc4, _ => TexFormat::Bc7Srgb };
-            let n = r32(r)?;
-            let mut mips = Vec::with_capacity(n as usize);
-            for _ in 0..n { mips.push(rpod::<u8>(r)?); }
-            c.textures.push(Texture { format, width: h[1], height: h[2], mips });
+            c.textures.push(if version == VERSION_SPLIT {
+                let rel = rstr(r)?;
+                let root = root.ok_or_else(|| bad("a version 3 .vchar loads from a path (its textures are beside it)"))?;
+                tex::load(&root.join(rel))?
+            } else {
+                tex::read_record(r)?
+            });
         }
         for _ in 0..r32(r)? {
             let name = rstr(r)?;
@@ -216,14 +264,24 @@ impl VChar {
         Ok(c)
     }
 
-    pub fn load(path: &std::path::Path) -> io::Result<Self> {
-        Self::read(&mut io::BufReader::new(std::fs::File::open(path)?))
+    /// Any version; a version 3 file's textures are read from beside it.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let root = path.parent().unwrap_or(Path::new("."));
+        Self::read_in(&mut io::BufReader::new(std::fs::File::open(path)?), Some(root))
     }
 
-    pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
-        let mut w = io::BufWriter::new(std::fs::File::create(path)?);
-        self.write(&mut w)?;
-        w.flush()
+    /// Version 3: each texture to `tex/<hash>.vtex` beside `path` (skipped when
+    /// that file is already there), then the file listing them, swapped in
+    /// whole. Old `.vtex` files stay for whatever else still lists them.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let root = path.parent().unwrap_or(Path::new("."));
+        let paths = self.textures.iter().map(|t| tex::store(root, t)).collect::<io::Result<Vec<_>>>()?;
+        let tmp = path.with_extension("vchar.tmp");
+        let mut w = io::BufWriter::new(std::fs::File::create(&tmp)?);
+        self.write_with(&mut w, Some(&paths))?;
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)
     }
 
     /// Bytes the GPU copy will take: vertex streams (positions twice: rest
@@ -303,6 +361,65 @@ mod tests {
         assert_eq!(d.morphs[0].entries, c.morphs[0].entries);
         assert_eq!(d.clips[0].data.len(), 10);
         assert_eq!(d.bones[0].rest, c.bones[0].rest);
+    }
+
+    #[test]
+    fn new_tex_formats_have_correct_block_sizes() {
+        // Block-compressed (4x4): 16 bytes/block except BC4's 8.
+        assert_eq!(TexFormat::Astc4x4Srgb.block_bytes(), 16);
+        assert_eq!(TexFormat::Astc4x4Srgb.block_dim(), 4);
+        assert_eq!(TexFormat::Astc4x4Unorm.block_bytes(), 16);
+        assert_eq!(TexFormat::Astc4x4Unorm.block_dim(), 4);
+        // Uncompressed: one texel is one "block", 4 bytes (RGBA8).
+        assert_eq!(TexFormat::Rgba8Srgb.block_bytes(), 4);
+        assert_eq!(TexFormat::Rgba8Srgb.block_dim(), 1);
+        assert_eq!(TexFormat::Rgba8Unorm.block_bytes(), 4);
+        assert_eq!(TexFormat::Rgba8Unorm.block_dim(), 1);
+        // Existing formats unchanged.
+        assert_eq!(TexFormat::Bc7Srgb.block_dim(), 4);
+        assert_eq!(TexFormat::Bc5.block_dim(), 4);
+        assert_eq!(TexFormat::Bc4.block_dim(), 4);
+    }
+
+    #[test]
+    fn new_tex_formats_round_trip_through_vchar() {
+        let c = VChar {
+            textures: vec![
+                Texture { format: TexFormat::Astc4x4Srgb, width: 4, height: 4, mips: vec![vec![1; 16]] },
+                Texture { format: TexFormat::Astc4x4Unorm, width: 4, height: 4, mips: vec![vec![2; 16]] },
+                Texture { format: TexFormat::Rgba8Srgb, width: 4, height: 4, mips: vec![vec![3; 64]] },
+                Texture { format: TexFormat::Rgba8Unorm, width: 4, height: 4, mips: vec![vec![4; 64]] },
+            ],
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        c.write(&mut buf).unwrap();
+        let d = VChar::read(&mut buf.as_slice()).unwrap();
+        assert_eq!(d.textures[0].format, TexFormat::Astc4x4Srgb);
+        assert_eq!(d.textures[1].format, TexFormat::Astc4x4Unorm);
+        assert_eq!(d.textures[2].format, TexFormat::Rgba8Srgb);
+        assert_eq!(d.textures[3].format, TexFormat::Rgba8Unorm);
+        for (a, b) in c.textures.iter().zip(&d.textures) { assert_eq!(a.mips, b.mips); }
+    }
+
+    #[test]
+    fn saves_textures_beside_it() {
+        let dir = std::env::temp_dir().join(format!("vchar-split-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Texture { format: TexFormat::Bc7Srgb, width: 4, height: 4, mips: vec![vec![3; 16]] };
+        let c = VChar { textures: vec![t.clone(), t.clone()], clips: vec![Clip { name: "idle".into(), fps: 30.0, frames: 1, data: vec![1.0; 10] }], ..Default::default() };
+        let path = dir.join("a.vchar");
+        c.save(&path).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), VERSION_SPLIT);
+        assert!(b.len() < 200, "textures went inline");
+        assert_eq!(std::fs::read_dir(dir.join(tex::DIR)).unwrap().count(), 1, "identical textures share a file");
+        let d = VChar::load(&path).unwrap();
+        assert_eq!(d.textures.len(), 2);
+        assert_eq!(d.textures[1].mips, t.mips);
+        assert_eq!(d.clips[0].data, c.clips[0].data);
+        assert!(VChar::read(&mut b.as_slice()).is_err(), "a stream can't find the textures");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

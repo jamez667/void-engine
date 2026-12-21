@@ -32,6 +32,9 @@ fn decode(t: &Texture) -> image::RgbaImage {
                     bcdec_rs::bc5(block, &mut rg, 8, false);
                     for i in 0..16 { out[i * 4] = rg[i * 2]; out[i * 4 + 1] = rg[i * 2 + 1]; out[i * 4 + 2] = 255; out[i * 4 + 3] = 255; }
                 }
+                // Mobile formats (ASTC/RGBA8) are never produced by this BC-only
+                // pipeline, so a `.vchar` old enough to need repadding never has them.
+                other => unimplemented!("vchar_repad only decodes BC textures, got {other:?}"),
             }
             for y in 0..4.min(h - by * 4) {
                 for x in 0..4.min(w - bx * 4) {

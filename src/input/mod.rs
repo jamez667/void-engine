@@ -1,8 +1,21 @@
 pub mod keybinds;
+#[cfg(not(feature = "window"))]
+mod keycode_shim;
 
 use glam::{DVec2, Vec2};
-use winit::keyboard::KeyCode;
-use winit::event::MouseButton;
+/// Key/mouse-button types, used throughout this module (and
+/// [`keybinds`]) as plain data — a bitset index, never dereferenced as an
+/// actual OS event. With the `window` feature these are winit's real
+/// types, identical to what a windowed build has always used. Without it
+/// (a headless server, or the Android `character`-only build), winit isn't
+/// linked at all, so a small stand-in with only the variants this crate
+/// names takes its place; see `keycode_shim`.
+#[cfg(feature = "window")]
+pub use winit::keyboard::KeyCode;
+#[cfg(feature = "window")]
+pub use winit::event::MouseButton;
+#[cfg(not(feature = "window"))]
+pub use keycode_shim::{KeyCode, MouseButton};
 
 /// Generic 2D movement input. Every 2D top-down game shares this bag:
 /// thrust/reverse + turn + brake for a ship or vehicle, WASD walk + shift

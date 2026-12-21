@@ -12,6 +12,8 @@
 //! Both are children of this module, so they reach `Renderer`'s private
 //! fields without any visibility widening.
 
+/// Window-backed GPU bring-up (`GpuContext::new(window)`). Feature `window`.
+#[cfg(feature = "window")]
 pub mod context;
 pub mod camera;
 pub mod batch;
@@ -33,39 +35,62 @@ pub mod scene3d;
 pub mod sky3d;
 #[cfg(feature = "render3d")]
 pub mod grade3d;
+#[cfg(feature = "window")]
 mod postprocess;
 /// Public because the depth format and the main pipeline's depth state are
 /// what any future 3D pipeline must match to share the main pass. The
 /// buffer itself stays `pub(super)`.
 pub mod depth;
+#[cfg(feature = "window")]
 mod shadow;
+#[cfg(feature = "window")]
 mod lights;
+#[cfg(feature = "window")]
 mod sun;
+#[cfg(feature = "window")]
 mod godray;
+#[cfg(feature = "window")]
 mod init;
+#[cfg(feature = "window")]
 mod frame;
 
+#[cfg(feature = "window")]
 use context::GpuContext;
+#[cfg(feature = "window")]
 use camera::Camera2D;
+#[cfg(feature = "window")]
 use batch::{Batch, Vertex};
+#[cfg(feature = "window")]
 use depth::DepthBuffer;
+#[cfg(feature = "window")]
 use postprocess::PostProcess;
+#[cfg(feature = "window")]
 use shadow::ShadowPass;
+#[cfg(feature = "window")]
 use lights::{LightPass, LightUniform, MAX_LIGHTS_PER_FRAME};
+#[cfg(feature = "window")]
 use sun::SunPass;
+#[cfg(feature = "window")]
 use godray::GodrayPass;
+#[cfg(feature = "window")]
 use glam::Vec2;
+#[cfg(feature = "window")]
 use bytemuck;
+#[cfg(feature = "window")]
 use wgpu::util::DeviceExt;
+#[cfg(feature = "window")]
 use std::sync::Arc;
+#[cfg(feature = "window")]
 use winit::window::Window;
 
+#[cfg(feature = "window")]
 pub struct ScreenshotData {
     pub pixels: Vec<u8>,   // RGBA8, no row padding
     pub width:  u32,
     pub height: u32,
 }
 
+#[cfg(feature = "window")]
 pub struct Renderer {
     pub gpu: GpuContext,
     pub camera: Camera2D,
@@ -264,6 +289,7 @@ pub struct Renderer {
     godray_split_index: Option<u32>,
 }
 
+#[cfg(feature = "window")]
 impl Renderer {
 
     pub fn resize(&mut self, width: u32, height: u32) {

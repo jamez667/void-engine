@@ -6,7 +6,7 @@
 //! one projection layer, no multiview.
 //!
 //! ```ignore
-//! let mut xr = Xr::new("app", CharacterGpu::required_features())?;
+//! let mut xr = Xr::new("app", CharacterGpu::required_features(&vchar))?;
 //! loop {
 //!     match xr.begin_frame()? {
 //!         Step::Exit => break,
@@ -180,7 +180,7 @@ fn vk_err(r: vk::Result) -> Error { format!("vulkan: {r:?}").into() }
 
 impl Xr {
     /// Start an OpenXR session. `features` are the wgpu features the
-    /// renderer needs (e.g. `CharacterGpu::required_features()`).
+    /// renderer needs (e.g. `CharacterGpu::required_features(&vchar)`).
     pub fn new(app: &str, features: wgpu::Features) -> Result<Self, Error> {
         let entry = load_entry()?;
         if !entry.enumerate_extensions()?.khr_vulkan_enable2 {

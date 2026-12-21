@@ -12,8 +12,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use serde::{Deserialize, Serialize};
-use winit::keyboard::KeyCode;
-use crate::input::InputState;
+use crate::input::{InputState, KeyCode};
 
 /// Parse a key label produced by [`key_label`] back into a `KeyCode`.
 /// Returns `None` if the label is unknown.
@@ -39,6 +38,10 @@ pub fn parse_key_label(s: &str) -> Option<KeyCode> {
 
 /// Human-friendly key name. Falls back to the winit debug name for
 /// keys not in the explicit table.
+// The `_` arm is unreachable without `window`: the shim `KeyCode` has
+// exactly these variants, but the real winit one (the default) has many
+// more, so it stays needed there.
+#[cfg_attr(not(feature = "window"), allow(unreachable_patterns))]
 pub fn key_label(k: KeyCode) -> String {
     match k {
         KeyCode::KeyA => "A".into(), KeyCode::KeyB => "B".into(), KeyCode::KeyC => "C".into(),

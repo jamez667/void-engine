@@ -43,7 +43,7 @@ fn main() {
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("hair_test"),
-            required_features: CharacterGpu::required_features(),
+            required_features: CharacterGpu::required_features(&data),
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
         },

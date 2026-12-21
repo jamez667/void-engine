@@ -1,37 +1,38 @@
 //! The game-facing entry points.
 //!
 //! `App` is the simulation half and exists in every build. `ClientApp` and
-//! `run` are the windowed half and need the `client` feature; a dedicated
-//! server drives `App` with `app_headless::run_headless` instead.
+//! `run` are the windowed half and need both the `client` and `window`
+//! features; a dedicated server drives `App` with
+//! `app_headless::run_headless` instead.
 //!
 //! (Plain code spans, not intra-doc links: these items are `cfg`-gated, so
 //! linking them breaks the docs in exactly the headless configuration this
 //! paragraph exists to explain.)
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use winit::application::ApplicationHandler;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use winit::event::{WindowEvent, DeviceEvent, DeviceId, MouseScrollDelta};
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use winit::window::{Window, WindowId, WindowAttributes};
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use winit::keyboard::PhysicalKey;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use glam::Vec2;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use std::sync::Arc;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use std::sync::mpsc;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use std::time::Instant;
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use crate::renderer::Renderer;
 use crate::input::InputState;
 use crate::ecs::World;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 use crate::time::Timestep;
 
 // `PerfSnapshot` moved to `crate::perf` so `renderer` can store one without
@@ -80,7 +81,7 @@ pub trait App: 'static {
 /// Split from [`App`] rather than defaulted on it so that a server build
 /// cannot accidentally depend on rendering, and so `render`'s signature can
 /// name `Renderer` without that type having to exist in a headless build.
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 pub trait ClientApp: App {
     fn render(
         &mut self,
@@ -96,13 +97,13 @@ pub trait ClientApp: App {
     fn window_title(&self) -> &'static str { "void_engine app" }
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 struct PerfLogger {
     tx: mpsc::SyncSender<String>,
     _thread: std::thread::JoinHandle<()>,
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 impl PerfLogger {
     fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel::<String>(4);
@@ -123,7 +124,7 @@ impl PerfLogger {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 struct PerfStats {
     frame_times: Vec<f64>,
     accum_update_ms: f64,
@@ -134,7 +135,7 @@ struct PerfStats {
     logger: PerfLogger,
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 impl PerfStats {
     fn new() -> Self {
         Self {
@@ -209,7 +210,7 @@ impl PerfStats {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 struct Handler<A: ClientApp> {
     app: A,
     window: Option<Arc<Window>>,
@@ -221,7 +222,7 @@ struct Handler<A: ClientApp> {
     perf: PerfStats,
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 impl<A: ClientApp> Handler<A> {
     fn new(app: A) -> Self {
         Self {
@@ -237,7 +238,7 @@ impl<A: ClientApp> Handler<A> {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 impl<A: ClientApp> ApplicationHandler for Handler<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = WindowAttributes::default()
@@ -424,7 +425,7 @@ impl<A: ClientApp> ApplicationHandler for Handler<A> {
 
 /// Open a window and run the game loop at the client rate (60 Hz fixed
 /// step, ~62 Hz render). Blocks until the window closes.
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", feature = "window"))]
 pub fn run<A: ClientApp>(app: A) {
     let _ = env_logger::try_init();
     let event_loop = EventLoop::new().unwrap();

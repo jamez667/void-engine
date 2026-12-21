@@ -1,0 +1,424 @@
+//! Builds a [`CharacterGpu`]: buffers, textures, bind group layouts/groups
+//! and every render/compute pipeline, all from one [`VChar`].
+
+use wgpu::util::DeviceExt;
+
+use crate::character::format::{TexFormat, VChar};
+use crate::character::hair_sim::HairSim;
+
+use super::{
+    CamU, CharacterGpu, LightsU, MatU, SceneU, SURF_STOCK, CAM_STRIDE, DENTS_SIZE, DEPTH_FORMAT, LUT_SIZE, MAX_VIEWS, MORPH_STRIDE, SHADOW_SIZE,
+};
+
+fn tex_format(f: TexFormat) -> wgpu::TextureFormat {
+    match f {
+        TexFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        TexFormat::Bc5 => wgpu::TextureFormat::Bc5RgUnorm,
+        TexFormat::Bc4 => wgpu::TextureFormat::Bc4RUnorm,
+        // Mobile/PowerVR counterparts: no BC support, ASTC instead (see
+        // `required_features`), or plain RGBA8 on a device with neither.
+        TexFormat::Astc4x4Srgb => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb },
+        TexFormat::Astc4x4Unorm => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm },
+        TexFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        TexFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+    }
+}
+
+fn solid(device: &wgpu::Device, queue: &wgpu::Queue, px: &[u8], format: wgpu::TextureFormat) -> wgpu::TextureView {
+    let t = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
+        label: Some("char solid"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, wgpu::util::TextureDataOrder::LayerMajor, px);
+    t.create_view(&Default::default())
+}
+
+/// Depth state for anything drawn into the shadow map: slope-scaled bias
+/// against acne (receivers also offset along their normal).
+pub fn shadow_depth() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(),
+        bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+    }
+}
+
+/// [`CharacterGpu::new_with`] options beyond the device/character/target
+/// `new` already took. Defaulted so `new` keeps working unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct CharacterGpuOpts {
+    /// Run the hair compute pipelines (strand physics). When `false`, or
+    /// when the device's `max_storage_buffers_per_shader_stage` is below
+    /// what the hair sim's two bind groups need (currently 10 — see
+    /// `hair_sim::sim`), hair is skinned rigidly with no physics instead;
+    /// the sim is simply never built, the same path an asset with no hair
+    /// at all already takes.
+    pub hair_sim: bool,
+}
+
+impl Default for CharacterGpuOpts {
+    fn default() -> Self { Self { hair_sim: true } }
+}
+
+impl CharacterGpu {
+    /// Features the device must have been created with, for `c`'s actual
+    /// textures — BC for any BC7/BC5/BC4 texture, ASTC for any ASTC one.
+    /// Uncompressed RGBA8 textures need neither. A character packed with a
+    /// mix (unusual, but not disallowed) needs both.
+    pub fn required_features(c: &VChar) -> wgpu::Features {
+        let mut f = wgpu::Features::empty();
+        for t in &c.textures {
+            match t.format {
+                TexFormat::Bc7Srgb | TexFormat::Bc5 | TexFormat::Bc4 => f |= wgpu::Features::TEXTURE_COMPRESSION_BC,
+                TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm => f |= wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+                TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => {}
+            }
+        }
+        f
+    }
+
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, c: &VChar, color: wgpu::TextureFormat, samples: u32) -> Self {
+        Self::new_with(device, queue, c, color, samples, CharacterGpuOpts::default())
+    }
+
+    pub fn new_with(device: &wgpu::Device, queue: &wgpu::Queue, c: &VChar, color: wgpu::TextureFormat, samples: u32, opts: CharacterGpuOpts) -> Self {
+        let mut gpu_bytes = 0u64;
+        let mut buf = |label: &str, contents: &[u8], usage: wgpu::BufferUsages| {
+            gpu_bytes += contents.len() as u64;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        };
+        let pos_bytes: &[u8] = bytemuck::cast_slice(&c.positions);
+        let pos_base = buf("char pos base", pos_bytes, wgpu::BufferUsages::COPY_SRC);
+        let pos_work = buf("char pos", pos_bytes, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let attrs = buf("char attrs", bytemuck::cast_slice(&c.vertices), wgpu::BufferUsages::VERTEX);
+        let index = buf("char index", bytemuck::cast_slice(&c.indices), wgpu::BufferUsages::INDEX);
+        let mut entries: Vec<u32> = Vec::new();
+        let mut morph_ranges = Vec::new();
+        for m in &c.morphs {
+            morph_ranges.push(((entries.len() / 3) as u32, m.entries.len() as u32));
+            entries.extend(m.entries.iter().flatten());
+        }
+        let morph_entries = (!entries.is_empty()).then(|| buf("char morphs", bytemuck::cast_slice(&entries), wgpu::BufferUsages::STORAGE));
+        let bones_size = (c.bones.len().max(1) * 64) as u64;
+        gpu_bytes += bones_size + CAM_STRIDE * MAX_VIEWS as u64 + MORPH_STRIDE * c.morphs.len().max(1) as u64;
+        let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char bones"), size: bones_size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char cam"), size: CAM_STRIDE * MAX_VIEWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let scene = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char scene"), size: (std::mem::size_of::<SceneU>() + DENTS_SIZE) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let lights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char lights"), size: std::mem::size_of::<LightsU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let shadow_view = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("char shadow map"),
+            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        }).create_view(&Default::default());
+        gpu_bytes += SHADOW_SIZE as u64 * SHADOW_SIZE as u64 * 4;
+        // Comparison sampler: hardware PCF, four taps blended per sample.
+        let shadow_smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("char shadow"),
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
+        });
+        // Hair sim needs 10 storage buffers in a stage across its two bind
+        // groups (see `hair_sim::sim`), over wgpu's default-limits guarantee
+        // of 8; skip it on `opts.hair_sim == false` or a device that falls
+        // short, same as having no hair at all (rigid skin, no physics).
+        let hair_sim_enabled = opts.hair_sim && device.limits().max_storage_buffers_per_shader_stage >= 10;
+        let hair = HairSim::new(device, c, &scene, &bones, hair_sim_enabled);
+        gpu_bytes += hair.bytes;
+        let morph_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char morph params"), size: MORPH_STRIDE * c.morphs.len().max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+
+        // Textures.
+        let mut views = Vec::new();
+        for t in &c.textures {
+            let fmt = tex_format(t.format);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("char tex"),
+                size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },
+                mip_level_count: t.mips.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: fmt, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+            });
+            // Generalized over the block size so this covers both the 4x4
+            // block formats (BC, ASTC) and the 1x1 "block" uncompressed
+            // RGBA8 fallback with the same arithmetic.
+            let dim = t.format.block_dim();
+            for (l, data) in t.mips.iter().enumerate() {
+                let (w, h) = ((t.width >> l).max(dim), (t.height >> l).max(dim));
+                queue.write_texture(
+                    wgpu::ImageCopyTexture { texture: &tex, mip_level: l as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    data,
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w / dim * t.format.block_bytes()), rows_per_image: Some(h / dim) },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                gpu_bytes += data.len() as u64;
+            }
+            views.push(tex.create_view(&Default::default()));
+        }
+        let white = solid(device, queue, &[255; 4], wgpu::TextureFormat::Rgba8UnormSrgb);
+        let flat = solid(device, queue, &[128, 128, 255, 255], wgpu::TextureFormat::Rgba8Unorm);
+        let no_rough = solid(device, queue, &[128], wgpu::TextureFormat::R8Unorm);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("char sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8, ..Default::default()
+        });
+
+        let lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("char display lut"),
+            size: wgpu::Extent3d { width: LUT_SIZE, height: LUT_SIZE, depth_or_array_layers: LUT_SIZE },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        gpu_bytes += (LUT_SIZE * LUT_SIZE * LUT_SIZE * 4) as u64;
+        let lut_smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("char display lut"),
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+        });
+
+        // Layouts.
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("char frame"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<CamU>() as u64) }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        // The shadow pass can't bind the map it's drawing into.
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("char shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                // The hair sim's swing, for the cutout shadow pass.
+                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("char shadow"), layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
+            ],
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
+        let mat_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("char material"),
+            entries: &[
+                tex_entry(0), tex_entry(1), tex_entry(4),
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("char frame"), layout: &frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cam, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CamU>() as u64) }) },
+                wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&lut.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut_smp) },
+                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
+            ],
+        });
+        let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
+            let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("char mat"),
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: [SURF_STOCK[0], if m.rough_tex >= 0 { 1.0 } else { 0.0 }, 0.0, 0.0] }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("char mat"), layout: &mat_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(pick(m.base_tex, &white)) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(pick(m.normal_tex, &flat)) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pick(m.rough_tex, &no_rough)) },
+                ],
+            });
+            ((bg, m.flags), u)
+        }).unzip();
+        let plain = c.materials.iter().map(|m| {
+            let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("char mat plain"),
+                contents: bytemuck::bytes_of(&MatU { color: [0.72, 0.70, 0.68, 1.0], flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: SURF_STOCK }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("char mat plain"), layout: &mat_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&white) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&flat) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&no_rough) },
+                ],
+            })
+        }).collect();
+
+        // Pipelines.
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(include_str!("../character.wgsl").into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char"), bind_group_layouts: &[&frame_layout, &mat_layout], push_constant_ranges: &[] });
+        let vbufs = [
+            wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] },
+            wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![1 => Snorm16x2, 2 => Unorm16x2, 3 => Uint16x4, 4 => Unorm8x4] },
+        ];
+        // `masked`: the cutout pass writing its own sample mask (fs_masked)
+        // in place of hardware alpha to coverage.
+        let make = |cutout: bool, masked: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if masked { "char cutout masked" } else if cutout { "char cutout" } else { "char opaque" }),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: if masked { "fs_masked" } else { "fs_main" }, compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: if cutout { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: cutout && !masked && samples > 1 },
+            multiview: None,
+            cache: None,
+        });
+        let opaque = make(false, false);
+        let cutout = make(true, false);
+        let cutout_masked = (samples == 4).then(|| make(true, true));
+        // Premultiplied over what's there, testing depth but not writing it.
+        let soft = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char cutout soft"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: "fs_soft", compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: color, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char shadow"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(shadow_depth()),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let shadow_cut_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("char shadow cutout"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow cutout"), bind_group_layouts: &[&shadow_layout, &mat_layout], push_constant_ranges: &[] })),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow_cut", buffers: &vbufs, compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_shadow_cut", targets: &[], compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(shadow_depth()),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let morph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("char morph"), source: wgpu::ShaderSource::Wgsl(include_str!("../morph.wgsl").into()) });
+        let morph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("char morph"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None },
+            ],
+        });
+        let morph_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("char morph"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&morph_layout], push_constant_ranges: &[] })),
+            module: &morph_shader, entry_point: "cs_morph", compilation_options: Default::default(), cache: None,
+        });
+        let morph_bg = morph_entries.as_ref().map(|e| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("char morph"), layout: &morph_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: e.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: pos_work.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &morph_params, offset: 0, size: wgpu::BufferSize::new(16) }) },
+            ],
+        }));
+
+        CharacterGpu {
+            pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
+            mat_colors: c.materials.iter().map(|m| m.color).collect(),
+            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_textures(textures: Vec<crate::character::format::Texture>) -> VChar {
+        VChar { textures, ..Default::default() }
+    }
+
+    #[test]
+    fn required_features_is_empty_for_a_characterless_vchar() {
+        assert_eq!(CharacterGpu::required_features(&VChar::default()), wgpu::Features::empty());
+    }
+
+    #[test]
+    fn required_features_asks_for_bc_when_textures_are_bc() {
+        let c = with_textures(vec![
+            crate::character::format::Texture { format: TexFormat::Bc7Srgb, width: 4, height: 4, mips: vec![vec![0; 16]] },
+            crate::character::format::Texture { format: TexFormat::Bc5, width: 4, height: 4, mips: vec![vec![0; 16]] },
+        ]);
+        let f = CharacterGpu::required_features(&c);
+        assert!(f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        assert!(!f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC));
+    }
+
+    #[test]
+    fn required_features_asks_for_astc_when_textures_are_astc() {
+        let c = with_textures(vec![
+            crate::character::format::Texture { format: TexFormat::Astc4x4Srgb, width: 4, height: 4, mips: vec![vec![0; 16]] },
+            crate::character::format::Texture { format: TexFormat::Astc4x4Unorm, width: 4, height: 4, mips: vec![vec![0; 16]] },
+        ]);
+        let f = CharacterGpu::required_features(&c);
+        assert!(f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC));
+        assert!(!f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+    }
+
+    #[test]
+    fn required_features_asks_for_neither_when_textures_are_rgba8() {
+        let c = with_textures(vec![
+            crate::character::format::Texture { format: TexFormat::Rgba8Srgb, width: 4, height: 4, mips: vec![vec![0; 64]] },
+            crate::character::format::Texture { format: TexFormat::Rgba8Unorm, width: 4, height: 4, mips: vec![vec![0; 64]] },
+        ]);
+        assert_eq!(CharacterGpu::required_features(&c), wgpu::Features::empty());
+    }
+
+    #[test]
+    fn new_tex_formats_map_to_correct_wgpu_formats() {
+        assert_eq!(tex_format(TexFormat::Astc4x4Srgb), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb });
+        assert_eq!(tex_format(TexFormat::Astc4x4Unorm), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm });
+        assert_eq!(tex_format(TexFormat::Rgba8Srgb), wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(tex_format(TexFormat::Rgba8Unorm), wgpu::TextureFormat::Rgba8Unorm);
+    }
+}
