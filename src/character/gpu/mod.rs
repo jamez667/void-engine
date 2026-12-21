@@ -142,9 +142,15 @@ pub struct CharacterGpu {
     shadow_smp: wgpu::Sampler,
     /// Her depth-only pass into the shadow map (no shadow map bound).
     shadow_bg: wgpu::BindGroup,
-    shadow_pipe: wgpu::RenderPipeline,
+    /// `None` when `CharacterGpuOpts::shadows` is off: skipped entirely at
+    /// setup rather than built and left unused, since a tile GPU (mobile)
+    /// may never even get to draw with them. (The PowerVR crash that
+    /// motivated this flag turned out to be `cutout_masked`'s `fs_masked`,
+    /// not these — see `CharacterGpuOpts::sample_mask` — but a shadow map
+    /// nothing draws into is still dead weight on a tile GPU, so this stays.)
+    shadow_pipe: Option<wgpu::RenderPipeline>,
     /// The same for cutouts (her hair): alpha-tested, so strands cast strand shadows.
-    shadow_cut_pipe: wgpu::RenderPipeline,
+    shadow_cut_pipe: Option<wgpu::RenderPipeline>,
     /// The display LUT ([`CharacterGpu::set_display_lut`]).
     lut: wgpu::Texture,
     /// Her hair's physics, stepped in [`CharacterGpu::encode_morphs`].

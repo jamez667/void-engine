@@ -65,10 +65,24 @@ pub struct CharacterGpuOpts {
     /// to `true`, and `new` (which every existing caller still uses) doesn't
     /// expose it.
     pub shadows: bool,
+    /// Build and use the `cutout_masked` pipeline (`fs_masked`, a manual
+    /// `@builtin(sample_mask)` fragment output standing in for hardware
+    /// alpha-to-coverage — see its doc comment) when `premultiply_cutout` is
+    /// set on a 4x target. `false` falls back to the plain alpha-to-coverage
+    /// `cutout` pipeline instead (`CharacterGpu::draw`'s `masked.unwrap_or`),
+    /// which still honours `premultiply_cutout` through `fs_main`'s own
+    /// `scene.params.z` term, just without `fs_masked`'s extra fix-up for a
+    /// frame that's read back and alpha-composited in software (Windows'
+    /// `UpdateLayeredWindow`, the one thing that actually needs it). PowerVR's
+    /// driver (`vulkan.powervr.so`, seen on a Pixel's "PowerVR D-Series
+    /// DXT-48-1536 MC1") has been seen to SIGSEGV its own fragment shader
+    /// compiler specifically on `fs_masked`'s `sample_mask` output, so mobile
+    /// turns this off. Desktop is unaffected: this defaults to `true`.
+    pub sample_mask: bool,
 }
 
 impl Default for CharacterGpuOpts {
-    fn default() -> Self { Self { hair_sim: true, shadows: true } }
+    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true } }
 }
 
 impl CharacterGpu {
@@ -312,24 +326,29 @@ impl CharacterGpu {
         ];
         // `masked`: the cutout pass writing its own sample mask (fs_masked)
         // in place of hardware alpha to coverage.
-        let make = |cutout: bool, masked: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(if masked { "char cutout masked" } else if cutout { "char cutout" } else { "char opaque" }),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: if masked { "fs_masked" } else { "fs_main" }, compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState { cull_mode: if cutout { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
-            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: cutout && !masked && samples > 1 },
-            multiview: None,
-            cache: None,
-        });
+        let make = |cutout: bool, masked: bool| {
+            let label = if masked { "char cutout masked" } else if cutout { "char cutout" } else { "char opaque" };
+            log::info!("char gpu: creating render pipeline {label:?}");
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader, entry_point: if masked { "fs_masked" } else { "fs_main" }, compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: if cutout { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: cutout && !masked && samples > 1 },
+                multiview: None,
+                cache: None,
+            })
+        };
         let opaque = make(false, false);
         let cutout = make(true, false);
-        let cutout_masked = (samples == 4).then(|| make(true, true));
+        let cutout_masked = (samples == 4 && opts.sample_mask).then(|| make(true, true));
         // Premultiplied over what's there, testing depth but not writing it.
+        log::info!("char gpu: creating render pipeline \"char cutout soft\"");
         let soft = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("char cutout soft"),
             layout: Some(&layout),
@@ -344,28 +363,42 @@ impl CharacterGpu {
             multiview: None,
             cache: None,
         });
-        let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("char shadow"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
-            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow", buffers: &vbufs, compilation_options: Default::default() },
-            fragment: None,
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(shadow_depth()),
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let shadow_cut_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("char shadow cutout"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow cutout"), bind_group_layouts: &[&shadow_layout, &mat_layout], push_constant_ranges: &[] })),
-            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow_cut", buffers: &vbufs, compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_shadow_cut", targets: &[], compilation_options: Default::default() }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(shadow_depth()),
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        // Skipped entirely when shadows are off, not just unused: a tile GPU
+        // (mobile) that never calls `shadow_pass`/`draw_shadow` gets nothing
+        // out of having built them, and PowerVR's driver has been seen to
+        // SIGSEGV in its own fragment shader compiler on `shadow_cut_pipe`'s
+        // `fs_shadow_cut` (a depth-only alpha-tested fragment shader with no
+        // colour target) -- see `CharacterGpuOpts::shadows`.
+        let (shadow_pipe, shadow_cut_pipe) = if opts.shadows {
+            log::info!("char gpu: creating render pipeline \"char shadow\"");
+            let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("char shadow"),
+                layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow"), bind_group_layouts: &[&shadow_layout], push_constant_ranges: &[] })),
+                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow", buffers: &vbufs, compilation_options: Default::default() },
+                fragment: None,
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(shadow_depth()),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            log::info!("char gpu: creating render pipeline \"char shadow cutout\"");
+            let shadow_cut_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("char shadow cutout"),
+                layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char shadow cutout"), bind_group_layouts: &[&shadow_layout, &mat_layout], push_constant_ranges: &[] })),
+                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_shadow_cut", buffers: &vbufs, compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs_shadow_cut", targets: &[], compilation_options: Default::default() }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(shadow_depth()),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            (Some(shadow_pipe), Some(shadow_cut_pipe))
+        } else {
+            log::info!("char gpu: skipping shadow/shadow-cutout pipelines (opts.shadows=false)");
+            (None, None)
+        };
 
         let morph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("char morph"), source: wgpu::ShaderSource::Wgsl(include_str!("../morph.wgsl").into()) });
         let morph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -376,6 +409,7 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None },
             ],
         });
+        log::info!("char gpu: creating compute pipeline \"char morph\"");
         let morph_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("char morph"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&morph_layout], push_constant_ranges: &[] })),
@@ -456,6 +490,11 @@ mod tests {
         assert!(CharacterGpuOpts::default().shadows);
     }
 
+    #[test]
+    fn character_gpu_opts_default_keeps_sample_mask_on() {
+        assert!(CharacterGpuOpts::default().sample_mask);
+    }
+
     /// Headless device, skipped (not failed) when no adapter is available — same convention as
     /// `tests/materials_render.rs`, so CI without a GPU stays green.
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -474,7 +513,7 @@ mod tests {
     fn character_gpu_builds_with_shadows_off() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
     }
 
     /// The default path (`shadows: true`, same as plain `new`) still builds, so this option
@@ -484,5 +523,14 @@ mod tests {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
         let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts::default());
+    }
+
+    /// `sample_mask: false` at 4x MSAA skips `cutout_masked` (no `fs_masked` compile at all) and
+    /// still builds cleanly — the path mobile's PowerVR workaround needs.
+    #[test]
+    fn character_gpu_builds_with_sample_mask_off_at_4x_msaa() {
+        let Some((device, queue)) = headless_device() else { return };
+        let c = VChar::default();
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
     }
 }
