@@ -69,29 +69,46 @@ pub enum TexFormat {
     Rgba8Srgb = 5,
     /// Uncompressed linear fallback (normals/masks), for a device with neither BC nor ASTC.
     Rgba8Unorm = 6,
+    /// Coarser ASTC colour block for surfaces that don't need 4x4's detail (mobile.rs picks this
+    /// for clothing/outfit textures, keeping [`Self::Astc4x4Srgb`] for her face/eyes/hair) — same
+    /// bytes per block as 4x4, spread over a 6x6 texel footprint, so ~2.25x smaller on disk/VRAM.
+    Astc6x6Srgb = 7,
+    /// [`Self::Astc6x6Srgb`]'s linear (normal/mask) counterpart.
+    Astc6x6Unorm = 8,
+    /// Coarsest ASTC colour block tried for non-detail surfaces: 8x8 texels a block, ~4x smaller
+    /// than 4x4. Tried before falling back to [`Self::Astc6x6Srgb`] if it looks worse up close.
+    Astc8x8Srgb = 9,
+    /// [`Self::Astc8x8Srgb`]'s linear (normal/mask) counterpart.
+    Astc8x8Unorm = 10,
 }
 
 impl TexFormat {
     /// Bytes of one block: 8 for a BC4 4x4 block, 16 for every other block
-    /// format here (BC5, BC7, both ASTC 4x4 variants), 4 for one RGBA8
-    /// texel (its "block" is a single texel).
+    /// format here (BC5, BC7, every ASTC footprint — a block is always 16
+    /// bytes in ASTC regardless of how many texels it covers), 4 for one
+    /// RGBA8 texel (its "block" is a single texel).
     pub fn block_bytes(self) -> u32 {
         match self {
             TexFormat::Bc4 => 8,
             TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => 4,
             TexFormat::Bc7Srgb | TexFormat::Bc5
-            | TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm => 16,
+            | TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm
+            | TexFormat::Astc6x6Srgb | TexFormat::Astc6x6Unorm
+            | TexFormat::Astc8x8Srgb | TexFormat::Astc8x8Unorm => 16,
         }
     }
 
-    /// Texels along one side of a block: 4 for every block-compressed
-    /// format here (BC and ASTC are both 4x4), 1 for the uncompressed RGBA8
-    /// fallbacks. Mip sizes and `write_texture`'s row/image strides are
-    /// computed in units of this, not a hardcoded 4, so both kinds share
-    /// the same math.
+    /// Texels along one side of a block: 4 for BC and ASTC 4x4, 6 or 8 for
+    /// the coarser ASTC footprints, 1 for the uncompressed RGBA8 fallbacks.
+    /// Mip sizes and `write_texture`'s row/image strides are computed in
+    /// units of this, rounded up (a block may hang over the texture's
+    /// right/bottom edge when its dimensions aren't a multiple of this) —
+    /// not a hardcoded 4, so every block footprint shares the same math.
     pub fn block_dim(self) -> u32 {
         match self {
             TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => 1,
+            TexFormat::Astc6x6Srgb | TexFormat::Astc6x6Unorm => 6,
+            TexFormat::Astc8x8Srgb | TexFormat::Astc8x8Unorm => 8,
             _ => 4,
         }
     }
@@ -379,6 +396,15 @@ mod tests {
         assert_eq!(TexFormat::Bc7Srgb.block_dim(), 4);
         assert_eq!(TexFormat::Bc5.block_dim(), 4);
         assert_eq!(TexFormat::Bc4.block_dim(), 4);
+        // Coarser ASTC footprints: still 16 bytes/block, but 6x6 or 8x8 texels.
+        for f in [TexFormat::Astc6x6Srgb, TexFormat::Astc6x6Unorm] {
+            assert_eq!(f.block_bytes(), 16);
+            assert_eq!(f.block_dim(), 6);
+        }
+        for f in [TexFormat::Astc8x8Srgb, TexFormat::Astc8x8Unorm] {
+            assert_eq!(f.block_bytes(), 16);
+            assert_eq!(f.block_dim(), 8);
+        }
     }
 
     #[test]
@@ -389,6 +415,10 @@ mod tests {
                 Texture { format: TexFormat::Astc4x4Unorm, width: 4, height: 4, mips: vec![vec![2; 16]] },
                 Texture { format: TexFormat::Rgba8Srgb, width: 4, height: 4, mips: vec![vec![3; 64]] },
                 Texture { format: TexFormat::Rgba8Unorm, width: 4, height: 4, mips: vec![vec![4; 64]] },
+                Texture { format: TexFormat::Astc6x6Srgb, width: 6, height: 6, mips: vec![vec![5; 16]] },
+                Texture { format: TexFormat::Astc6x6Unorm, width: 6, height: 6, mips: vec![vec![6; 16]] },
+                Texture { format: TexFormat::Astc8x8Srgb, width: 8, height: 8, mips: vec![vec![7; 16]] },
+                Texture { format: TexFormat::Astc8x8Unorm, width: 8, height: 8, mips: vec![vec![8; 16]] },
             ],
             ..Default::default()
         };
@@ -397,6 +427,10 @@ mod tests {
         let d = VChar::read(&mut buf.as_slice()).unwrap();
         assert_eq!(d.textures[0].format, TexFormat::Astc4x4Srgb);
         assert_eq!(d.textures[1].format, TexFormat::Astc4x4Unorm);
+        assert_eq!(d.textures[4].format, TexFormat::Astc6x6Srgb);
+        assert_eq!(d.textures[5].format, TexFormat::Astc6x6Unorm);
+        assert_eq!(d.textures[6].format, TexFormat::Astc8x8Srgb);
+        assert_eq!(d.textures[7].format, TexFormat::Astc8x8Unorm);
         assert_eq!(d.textures[2].format, TexFormat::Rgba8Srgb);
         assert_eq!(d.textures[3].format, TexFormat::Rgba8Unorm);
         for (a, b) in c.textures.iter().zip(&d.textures) { assert_eq!(a.mips, b.mips); }

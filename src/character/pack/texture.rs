@@ -143,8 +143,11 @@ fn compress(m: &image::RgbaImage, format: TexFormat, alpha: bool) -> Vec<u8> {
         }
         // ASTC/RGBA8 (mobile) are runtime decode targets only — nothing in
         // the Blender->`.vchar` pipeline emits them yet, so the packer has
-        // no encoder for them. Panic rather than silently miscompress.
-        TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm | TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => {
+        // no encoder for them (memosy.ai-vr's own `--make-mobile` bake does
+        // that separately, through `imgio`, straight from this packer's
+        // already-decoded source images). Panic rather than silently miscompress.
+        TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm | TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm
+        | TexFormat::Astc6x6Srgb | TexFormat::Astc6x6Unorm | TexFormat::Astc8x8Srgb | TexFormat::Astc8x8Unorm => {
             unimplemented!("character-pack has no encoder for {format:?} yet (BC7/BC4/BC5 only)")
         }
     }

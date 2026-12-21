@@ -19,6 +19,12 @@ fn tex_format(f: TexFormat) -> wgpu::TextureFormat {
         // `required_features`), or plain RGBA8 on a device with neither.
         TexFormat::Astc4x4Srgb => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb },
         TexFormat::Astc4x4Unorm => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm },
+        // Coarser footprints for surfaces that don't need 4x4's detail (mobile.rs's bake picks
+        // these for clothing, keeping 4x4 for face/eyes/hair) -- same wgpu feature either way.
+        TexFormat::Astc6x6Srgb => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B6x6, channel: wgpu::AstcChannel::UnormSrgb },
+        TexFormat::Astc6x6Unorm => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B6x6, channel: wgpu::AstcChannel::Unorm },
+        TexFormat::Astc8x8Srgb => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B8x8, channel: wgpu::AstcChannel::UnormSrgb },
+        TexFormat::Astc8x8Unorm => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B8x8, channel: wgpu::AstcChannel::Unorm },
         TexFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
         TexFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
     }
@@ -95,7 +101,11 @@ impl CharacterGpu {
         for t in &c.textures {
             match t.format {
                 TexFormat::Bc7Srgb | TexFormat::Bc5 | TexFormat::Bc4 => f |= wgpu::Features::TEXTURE_COMPRESSION_BC,
-                TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm => f |= wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+                // One wgpu feature covers every ASTC block footprint (4x4 through 12x12), so
+                // 6x6/8x8 need nothing beyond what 4x4 already asked for.
+                TexFormat::Astc4x4Srgb | TexFormat::Astc4x4Unorm
+                | TexFormat::Astc6x6Srgb | TexFormat::Astc6x6Unorm
+                | TexFormat::Astc8x8Srgb | TexFormat::Astc8x8Unorm => f |= wgpu::Features::TEXTURE_COMPRESSION_ASTC,
                 TexFormat::Rgba8Srgb | TexFormat::Rgba8Unorm => {}
             }
         }
@@ -180,16 +190,22 @@ impl CharacterGpu {
                 mip_level_count: t.mips.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                 format: fmt, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
             });
-            // Generalized over the block size so this covers both the 4x4
-            // block formats (BC, ASTC) and the 1x1 "block" uncompressed
-            // RGBA8 fallback with the same arithmetic.
+            // Generalized over the block size so this covers every block
+            // format (BC and every ASTC footprint) and the 1x1 "block"
+            // uncompressed RGBA8 fallback with the same arithmetic.
+            // `div_ceil`, not plain division: a power-of-two mip dimension
+            // (after the `.max(dim)` floor below) is always an exact
+            // multiple of 4 or 8, but never generally of 6 -- a 6x6 texture
+            // whose mip is e.g. 8 texels wide still covers 2 blocks across
+            // (the second one partly past the edge), not 1. Already-exact
+            // divisions (every other format here) are unaffected.
             let dim = t.format.block_dim();
             for (l, data) in t.mips.iter().enumerate() {
                 let (w, h) = ((t.width >> l).max(dim), (t.height >> l).max(dim));
                 queue.write_texture(
                     wgpu::ImageCopyTexture { texture: &tex, mip_level: l as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     data,
-                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w / dim * t.format.block_bytes()), rows_per_image: Some(h / dim) },
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w.div_ceil(dim) * t.format.block_bytes()), rows_per_image: Some(h.div_ceil(dim)) },
                     wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 );
                 gpu_bytes += data.len() as u64;
@@ -481,8 +497,42 @@ mod tests {
     fn new_tex_formats_map_to_correct_wgpu_formats() {
         assert_eq!(tex_format(TexFormat::Astc4x4Srgb), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb });
         assert_eq!(tex_format(TexFormat::Astc4x4Unorm), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm });
+        assert_eq!(tex_format(TexFormat::Astc6x6Srgb), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B6x6, channel: wgpu::AstcChannel::UnormSrgb });
+        assert_eq!(tex_format(TexFormat::Astc6x6Unorm), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B6x6, channel: wgpu::AstcChannel::Unorm });
+        assert_eq!(tex_format(TexFormat::Astc8x8Srgb), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B8x8, channel: wgpu::AstcChannel::UnormSrgb });
+        assert_eq!(tex_format(TexFormat::Astc8x8Unorm), wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B8x8, channel: wgpu::AstcChannel::Unorm });
         assert_eq!(tex_format(TexFormat::Rgba8Srgb), wgpu::TextureFormat::Rgba8UnormSrgb);
         assert_eq!(tex_format(TexFormat::Rgba8Unorm), wgpu::TextureFormat::Rgba8Unorm);
+    }
+
+    #[test]
+    fn required_features_asks_for_astc_when_textures_are_astc_6x6_or_8x8() {
+        let c = with_textures(vec![
+            crate::character::format::Texture { format: TexFormat::Astc6x6Srgb, width: 6, height: 6, mips: vec![vec![0; 16]] },
+            crate::character::format::Texture { format: TexFormat::Astc8x8Unorm, width: 8, height: 8, mips: vec![vec![0; 16]] },
+        ]);
+        let f = CharacterGpu::required_features(&c);
+        assert!(f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC));
+        assert!(!f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+    }
+
+    /// An 8-texel-wide mip of a 6x6-block texture isn't a multiple of 6 (no power of two ever
+    /// is) -- `div_ceil`, not the plain division this upload used before, must round that up to
+    /// 2 blocks across so `write_texture`'s declared layout matches the full-block-per-edge data
+    /// `imgio`'s encoder actually produced. A real device validates this; a wrong stride here
+    /// would be a validation error (debug) or silently wrong pixels (release), not a panic from
+    /// this crate's own code, so this test only proves it builds without the GPU rejecting it.
+    #[test]
+    fn character_gpu_uploads_astc_6x6_with_a_non_aligned_mip() {
+        let Some((device, queue)) = headless_device_with(wgpu::Features::TEXTURE_COMPRESSION_ASTC) else { return };
+        let c = with_textures(vec![crate::character::format::Texture {
+            format: TexFormat::Astc6x6Srgb,
+            width: 8, height: 8,
+            // mip0: div_ceil(8,6) = 2 blocks/side = 4 blocks * 16 bytes. mip1 (4 -> floored to
+            // the 6-texel block minimum): 1 block * 16 bytes.
+            mips: vec![vec![0; 64], vec![0; 16]],
+        }]);
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
     }
 
     #[test]
@@ -498,10 +548,16 @@ mod tests {
     /// Headless device, skipped (not failed) when no adapter is available — same convention as
     /// `tests/materials_render.rs`, so CI without a GPU stays green.
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        headless_device_with(wgpu::Features::empty())
+    }
+
+    /// `headless_device`, requesting `features` — also skipped (not failed) when the adapter
+    /// can't grant them (e.g. no ASTC support), same reasoning as a missing adapter entirely.
+    fn headless_device_with(features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
         pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor { label: Some("char gpu opts test"), required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::default() },
+            &wgpu::DeviceDescriptor { label: Some("char gpu opts test"), required_features: features, required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::default() },
             None,
         )).ok()
     }

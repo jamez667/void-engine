@@ -38,6 +38,10 @@ pub fn read_record(r: &mut impl Read) -> io::Result<Texture> {
         4 => TexFormat::Astc4x4Unorm,
         5 => TexFormat::Rgba8Srgb,
         6 => TexFormat::Rgba8Unorm,
+        7 => TexFormat::Astc6x6Srgb,
+        8 => TexFormat::Astc6x6Unorm,
+        9 => TexFormat::Astc8x8Srgb,
+        10 => TexFormat::Astc8x8Unorm,
         _ => TexFormat::Bc7Srgb,
     };
     let (width, height) = (r32(r)?, r32(r)?);
@@ -111,7 +115,10 @@ mod tests {
 
     #[test]
     fn new_formats_round_trip_by_code() {
-        for format in [TexFormat::Astc4x4Srgb, TexFormat::Astc4x4Unorm, TexFormat::Rgba8Srgb, TexFormat::Rgba8Unorm] {
+        for format in [
+            TexFormat::Astc4x4Srgb, TexFormat::Astc4x4Unorm, TexFormat::Rgba8Srgb, TexFormat::Rgba8Unorm,
+            TexFormat::Astc6x6Srgb, TexFormat::Astc6x6Unorm, TexFormat::Astc8x8Srgb, TexFormat::Astc8x8Unorm,
+        ] {
             let t = Texture { format, width: 4, height: 4, mips: vec![vec![42; 16]] };
             let b = to_bytes(&t);
             let d = from_bytes(&b).unwrap();
