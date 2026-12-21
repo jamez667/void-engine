@@ -82,6 +82,9 @@ const SQUISH_AT: f32 = 1.7;
 const SPREAD: f32 = 0.5;
 // Point lights are scaled up to her HDR (key 1-2) before the tonemap.
 const POINT_GAIN: f32 = 1.4;
+// Skin's edge for the env_spec sky/ground reflection below: a mid rough dielectric, not the
+// eyes' or glass's glass-smooth 1.0 (see `shade`'s `if (skin) { edge = ... }`).
+const SKIN_ENV_EDGE: f32 = 0.35;
 // Eye catchlights: a light mirrored in the moisture film, a disc about 12
 // degrees in radius (a screen at arm's length) with a soft edge (cosines of its outer and inner radius),
 // at the radiance of an area light that size (far above its irradiance).
@@ -468,7 +471,13 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     let r = reflect(-v, n);
     // Rough, its edges reflect less (Lagarde's roughness-aware Schlick): a rough
     // cloth's silhouette doesn't turn to a mirror of the sky as smooth glass's does.
-    let edge = select(1.0, max(1.0 - rough, 0.04), rough >= 0.0);
+    var edge = select(1.0, max(1.0 - rough, 0.04), rough >= 0.0);
+    // Skin has no roughness map of its own (`rough` above is left at the `-1.0` sentinel for it,
+    // same as the eyes), so without this it takes the full glass-smooth edge the eyes want -- a
+    // bright white line wherever skin turns edge-on to the camera, worst on the lip seam's crease
+    // and the jaw's silhouette. Blender's skin shader carries real specular roughness; this is
+    // that, just for the one term the roughness map can't reach.
+    if (skin) { edge = SKIN_ENV_EDGE; }
     let fres = 0.04 + (edge - 0.04) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
     lit += mix(scene.ground.rgb, scene.sky.rgb, r.y * 0.5 + 0.5) * fres * scene.look.z;
     // Thin wall (CharacterGpu::set_thin_wall), as DAZ's hair shader in
