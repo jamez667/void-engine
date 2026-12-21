@@ -128,6 +128,15 @@ impl Targets {
 
     /// Begin a pass that renders here and resolves into `out`.
     pub fn pass<'e>(&'e self, enc: &'e mut wgpu::CommandEncoder, out: &'e wgpu::TextureView, clear: wgpu::Color) -> wgpu::RenderPass<'e> {
+        self.pass_with(enc, out, clear, None)
+    }
+
+    /// `pass`, with GPU timestamp queries at the pass boundary (`Features::TIMESTAMP_QUERY`) for a
+    /// caller measuring its own frame time -- `None` is exactly `pass`'s own behaviour.
+    pub fn pass_with<'e>(
+        &'e self, enc: &'e mut wgpu::CommandEncoder, out: &'e wgpu::TextureView, clear: wgpu::Color,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'e>>,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve) = match &self.msaa { Some(m) => (m, Some(out)), None => (out, None) };
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("char"),
@@ -140,7 +149,7 @@ impl Targets {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None, occlusion_query_set: None,
+            timestamp_writes, occlusion_query_set: None,
         })
     }
 }
