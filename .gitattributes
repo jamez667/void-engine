@@ -1,0 +1,6 @@
+* text=auto eol=crlf
+*.sh text eol=lf
+*.bash text eol=lf
+Dockerfile* text eol=lf
+*.dockerfile text eol=lf
+Makefile text eol=lf
