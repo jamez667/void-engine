@@ -215,6 +215,7 @@ during the `export` command only.
 | `zero_props` | `[]` | rig-prop prefixes zeroed for the rest geometry |
 | `morphs` | `[]` | rig props, each baked at 1.0 as a morph |
 | `strip` | `[]` | substrings removed from a prop name for its morph's name |
+| `mixes` | none | a JSON file `{ "<morph>": { "<rig prop>": weight, ... } }`; each entry baked as one morph with all its props set at once (a missing prop is reported and skipped) |
 | `shape_keys` | none | `{ mesh, prefixes }` — matching shape keys (on `mesh`, and same-named ones on other exported meshes) baked as morphs too |
 | `remove_modifiers` | `[]` | modifier types removed before export (the blend isn't saved) |
 | `unweighted` | `{bone: first bone}` | `{ bone, objects }` — where unweighted vertices ride, by object-name substring, else `bone` |

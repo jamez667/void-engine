@@ -5,6 +5,8 @@
     zero_props = ["facs"]             rig props (by prefix) zeroed for the rest geometry
     morphs = [...]                    rig props, each baked at 1.0 as a morph
     strip = ["facs_ctrl_", ...]       removed from a prop's name for its morph's
+    mixes = "faces.json"              { "<morph>": { "<rig prop>": weight, ... } }: each
+                                      baked as one morph with all its props set at once
     shape_keys = { mesh = "Body", prefixes = ["try_", ...] }
                                       shape keys (on mesh, and the same name on any other
                                       exported mesh) baked as morphs too
@@ -27,11 +29,13 @@ pose bone at identity in POSE (so face bones driven by the props count).
 blend as saved when it has one, the number in the config otherwise. Morphs stay relative to
 the neutral face, except `blink`, which closes from the resting eyes: the rest face with only
 the keys marked `blink = true` (so a resting smile doesn't twitch with every blink)."""
+import json
 import os
 
 import bpy
 import numpy as np
 
+from . import config
 from . import export as vx
 from .export.cull import Cull
 
@@ -125,6 +129,11 @@ def run(cfg, out):
         rest_face(False)
         geo.P += rf - base
         print("VCX rest face max", float(np.abs(rf - base).max()))
+        # Morphs are measured from here on with the resting face off (its keys at 0, drivers
+        # live), so their base is that state too. `base` was the blend as saved, its muted
+        # keys at their resting values: against it every morph also took the resting face
+        # back off, so her resting smile fell whenever she spoke or made a face.
+        base = vx.positions(geo)
 
     blink = rf_cfg.get("blink")
     strip = e.get("strip", [])
@@ -137,6 +146,17 @@ def run(cfg, out):
         short = name
         for s in strip: short = short.replace(s, "")
         morphs.append(vx.morph(short, d))
+    mixes = e.get("mixes")
+    if mixes:
+        with open(config.path(cfg, mixes), encoding="utf-8") as f: mixes = json.load(f)
+    for name, mix in (mixes or {}).items():
+        missing = [k for k in mix if k not in rig.keys()]
+        if missing: print("VCX missing mix prop", name, missing)
+        mix = {k: v for k, v in mix.items() if k not in missing}
+        for k, v in mix.items(): rig[k] = v
+        upd(); d = vx.positions(geo) - base
+        for k in mix: rig[k] = 0.0
+        morphs.append(vx.morph(name, d))
     sks = e.get("shape_keys")
     src = bpy.data.objects.get(sks["mesh"]) if sks else None
     if src and src.data.shape_keys:
