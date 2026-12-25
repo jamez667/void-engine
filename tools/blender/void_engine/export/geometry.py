@@ -6,8 +6,9 @@ from .materials import borrow_alpha, daz_budget, daz_cutout, mat_info, no_color
 
 # ---- geometry
 class Geometry:
-    """Every mesh merged: streams P/N/UV/J/W (Y-up, v down), per-material index
-    lists (`subs`), manifest materials, and `ranges` (object, first vertex,
+    """Every mesh merged: streams P/N/UV/J/W (Y-up, v down), C (each vertex's
+    `cloth` vertex group weight, 0-255: where the cloth sim lets it hang free,
+    docs/specs/02-cloth.md in void-engine), per-material index lists (`subs`), manifest materials, and `ranges` (object, first vertex,
     count, source vertex per vertex) for re-reading positions after a change."""
 
 def geometry(rig, meshes, bidx, out, skip_mats=(), cutout=daz_cutout, budget=daz_budget, color=no_color,
@@ -20,7 +21,7 @@ def geometry(rig, meshes, bidx, out, skip_mats=(), cutout=daz_cutout, budget=daz
     wbones = wbones or bidx
     g = Geometry()
     mats, mat_idx = [], {}
-    P, N, UV, J, W = [], [], [], [], []
+    P, N, UV, J, W, C = [], [], [], [], [], []
     subs = {}          # mat index -> list of index arrays
     ranges = []
     vbase = 0
@@ -44,6 +45,12 @@ def geometry(rig, meshes, bidx, out, skip_mats=(), cutout=daz_cutout, budget=daz
         arm_mod = next((m for m in o.modifiers if m.type == "ARMATURE"), None)
         arm_obj = arm_mod.object if arm_mod else None
         jw = np.zeros((nv, 4), np.int32); ww = np.zeros((nv, 4), np.float32)
+        cloth = np.zeros(nv, np.uint8)
+        cg = o.vertex_groups.get("cloth")
+        if cg is not None:
+            for i, v in enumerate(src.vertices):
+                for g_ in v.groups:
+                    if g_.group == cg.index: cloth[i] = round(min(max(g_.weight, 0.0), 1.0) * 255)
         if arm_obj is rig:
             gmap = {g_.index: wbones.get(g_.name) for g_ in o.vertex_groups}
             fallback, unweighted_n = unweighted(o), 0
@@ -66,7 +73,7 @@ def geometry(rig, meshes, bidx, out, skip_mats=(), cutout=daz_cutout, budget=daz
         _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
         inv = inv.reshape(-1)
         vsrc = lv[first]
-        P.append(co[vsrc]); N.append(cn[first]); UV.append(uv[first]); J.append(jw[vsrc]); W.append(ww[vsrc])
+        P.append(co[vsrc]); N.append(cn[first]); UV.append(uv[first]); J.append(jw[vsrc]); W.append(ww[vsrc]); C.append(cloth[vsrc])
         tri_loops = np.empty(len(me.loop_triangles) * 3, np.int32); me.loop_triangles.foreach_get("loops", tri_loops)
         tri_mat = np.empty(len(me.loop_triangles), np.int32); me.loop_triangles.foreach_get("material_index", tri_mat)
         tris = inv[tri_loops].reshape(-1, 3) + vbase
@@ -89,7 +96,7 @@ def geometry(rig, meshes, bidx, out, skip_mats=(), cutout=daz_cutout, budget=daz
         vbase += len(first)
         ev.to_mesh_clear()
     g.P = yup(np.concatenate(P)); g.N = yup(np.concatenate(N))
-    g.UV = np.concatenate(UV); g.J = np.concatenate(J); g.W = np.concatenate(W)
+    g.UV = np.concatenate(UV); g.J = np.concatenate(J); g.W = np.concatenate(W); g.C = np.concatenate(C)
     g.UV[:, 1] = 1.0 - g.UV[:, 1]          # GPU convention: v down
     borrow_alpha(mats)
     g.subs, g.mats, g.ranges = subs, mats, ranges
@@ -119,7 +126,7 @@ def drop_unused(g, morphs=()):
     for v in g.subs.values():
         for ix in v: used[ix] = True
     remap = np.cumsum(used) - 1
-    g.P, g.N, g.UV, g.J, g.W = g.P[used], g.N[used], g.UV[used], g.J[used], g.W[used]
+    g.P, g.N, g.UV, g.J, g.W, g.C = g.P[used], g.N[used], g.UV[used], g.J[used], g.W[used], g.C[used]
     g.subs = {k: [remap[ix] for ix in v] for k, v in g.subs.items()}
     g.ranges = None
     print("VCX dropped unused vertices", int((~used).sum()))

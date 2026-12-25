@@ -36,7 +36,7 @@ pub(super) struct Particle {
     pub(super) link: [u32; 4],
 }
 
-pub(super) struct Built {
+pub(crate) struct Built {
     pub(super) parts: Vec<Particle>,
     /// Her arms and body below the head as points ([`mesh_points`]).
     pub(super) mesh: Vec<MeshPt>,
@@ -51,7 +51,8 @@ pub(super) struct Built {
     pub(super) head: u32,
 }
 
-pub(super) fn build(c: &VChar) -> Option<Built> {
+/// At most `budget` particles (the voxel grows till they fit).
+pub(super) fn build(c: &VChar, budget: usize) -> Option<Built> {
     let head = c.bones.iter().position(|b| b.name == "head")? as u32;
     let head_at = Vec3::new(c.bones[head as usize].rest[12], c.bones[head as usize].rest[13], c.bones[head as usize].rest[14]);
     let n = c.positions.len();
@@ -85,7 +86,7 @@ pub(super) fn build(c: &VChar) -> Option<Built> {
             acc[i as usize].0 += pos(v);
             acc[i as usize].1 += 1.0;
         }
-        if acc.len() < 65536 { break (cells, keys, acc.iter().map(|(s, k)| *s / *k).collect::<Vec<Vec3>>()); }
+        if acc.len() <= budget { break (cells, keys, acc.iter().map(|(s, k)| *s / *k).collect::<Vec<Vec3>>()); }
         voxel *= 1.5;
     };
     let np = centroids.len();
@@ -176,13 +177,7 @@ pub(super) fn build(c: &VChar) -> Option<Built> {
                 best.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
         }
-        let w: Vec<f32> = best.iter().map(|(d, _)| if *d < f32::MAX { 1.0 / (d + 0.003).powi(2) } else { 0.0 }).collect();
-        let sum: f32 = w.iter().sum();
-        let mut q: [u8; 4] = std::array::from_fn(|i| (w[i] / sum * 255.0).round() as u8);
-        q[0] = q[0].wrapping_add(255u8.wrapping_sub(q.iter().fold(0u8, |a, b| a.wrapping_add(*b))));
-        bind[v * 3] = best[0].1 | best[1].1 << 16;
-        bind[v * 3 + 1] = best[2].1 | best[3].1 << 16;
-        bind[v * 3 + 2] = u32::from_le_bytes(q);
+        bind[v * 3..v * 3 + 3].copy_from_slice(&crate::character::swing::bind_four(&best, 2));
     }
     // Every particle keeps a particle's width out of her skin, even one whose rest pose is in it
     // (a clump of hair's middle, on her curved back): allowed in, it just stays sunk there.

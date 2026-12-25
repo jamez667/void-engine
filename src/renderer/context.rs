@@ -37,7 +37,7 @@ impl GpuContext {
                 &wgpu::DeviceDescriptor {
                     label: None,
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits: wgpu::Limits { max_storage_buffers_per_shader_stage: adapter.limits().max_storage_buffers_per_shader_stage.min(16), ..wgpu::Limits::default() },
                     memory_hints: Default::default(),
                 },
                 None,

@@ -8,7 +8,7 @@ use std::time::Instant;
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-use super::build::build;
+use super::build::Built;
 use super::MAX_CAPS;
 
 /// The bend back toward rest per step at the loosest and at the roots, and
@@ -49,6 +49,8 @@ struct Sim {
     mesh_push: wgpu::ComputePipeline,
     nmesh: u32,
     last: Mutex<Option<Instant>>,
+    /// Time not yet stepped (under a step): at 90 Hz a frame owes 1.5 steps.
+    owed: Mutex<f32>,
     /// (bend_tip, damp, bend_root, loose_at), and [`HairSim::set_air`]'s.
     motion: Mutex<(f32, f32, f32, f32)>,
     air: Mutex<f32>,
@@ -83,39 +85,25 @@ pub struct HairSnapshot {
 }
 
 pub struct HairSim {
-    /// [`super::build::Built::bind`], for the vertex shader.
-    pub bind: wgpu::Buffer,
-    /// Each particle's offset from where the head carries it, world metres.
-    pub disp: wgpu::Buffer,
     sim: Option<Sim>,
     /// Bytes on the GPU.
     pub bytes: u64,
 }
 
 impl HairSim {
-    /// `scene` and `bones` are [`super::super::gpu::CharacterGpu`]'s: the
-    /// model matrix first, then the skin matrices. `enabled` turns off the
-    /// compute pipelines below (hair is then skinned rigidly, no physics) —
-    /// the caller passes `false` when it asked for no hair sim, or when the
-    /// device can't afford it (`CharacterGpuOpts::hair_sim` docs the exact
-    /// limit). Takes the same "no hair" stub as a character with none at
-    /// all: the vertex shader's `hair_bind` read is already guarded by
-    /// `arrayLength`, so real hair geometry simply gets no displacement.
-    pub fn new(device: &wgpu::Device, c: &crate::character::format::VChar, scene: &wgpu::Buffer, bones: &wgpu::Buffer, enabled: bool) -> Self {
+    /// `b` is [`super::plan`]'s hair, `None` for none or no physics (the
+    /// hair is then skinned rigidly). `scene` and `bones` are
+    /// [`super::super::gpu::CharacterGpu`]'s: the model matrix first, then
+    /// the skin matrices. Each step writes particle `i`'s offset to `disp[i]`
+    /// ([`crate::character::swing`]; hair's particles come first).
+    pub(crate) fn new(device: &wgpu::Device, b: Option<Built>, scene: &wgpu::Buffer, bones: &wgpu::Buffer, disp: &wgpu::Buffer) -> Self {
         let mut bytes = 0u64;
         let mut buf = |label: &str, contents: &[u8], usage: wgpu::BufferUsages| {
             bytes += contents.len() as u64;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
         };
         let st = wgpu::BufferUsages::STORAGE;
-        let b = if enabled { build(c) } else { None };
-        let Some(b) = b else {
-            // No hair, or physics disabled: nothing moves (one vertex's
-            // worth, weighted zero).
-            let bind = buf("hair bind", bytemuck::cast_slice(&[0u32; 3]), st);
-            let disp = buf("hair disp", &[0u8; 16], st);
-            return HairSim { bind, disp, sim: None, bytes };
-        };
+        let Some(b) = b else { return HairSim { sim: None, bytes } };
         let np = b.parts.len();
         let zeros = vec![0u8; np * 16];
         let parts = buf("hair particles", bytemuck::cast_slice(&b.parts), st);
@@ -131,8 +119,6 @@ impl HairSim {
         let state = buf("hair state", &vec![0u8; np * 32], st);
         let x = buf("hair x", &zeros, st | wgpu::BufferUsages::COPY_SRC);
         let shapes = buf("hair shapes", &vec![0u8; b.body.len().max(1) * 64], st | wgpu::BufferUsages::COPY_SRC);
-        let disp = buf("hair disp", &zeros, st);
-        let bind = buf("hair bind", bytemuck::cast_slice(&b.bind), st);
         let nlev = b.levels.len() as u32 - 1;
         let nbody = b.body.len() as u32;
         let u0 = SimU { head: b.head, count: np as u32, reset: 1, levels: nlev, bend_tip: BEND_TIP, damp: DAMP, bend_root: BEND_ROOT, loose_at: LOOSE_AT, air: 0.0, time: 0.0, still: 0.0, ncaps: 0, nbody, hold: 0.0, _pad: [0; 2] };
@@ -152,7 +138,7 @@ impl HairSim {
             entries: &[
                 res(0, &parts), res(1, &levels), res(2, bones),
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: scene, offset: 0, size: wgpu::BufferSize::new(64) }) },
-                res(4, &uni), res(5, &state), res(6, &disp), res(7, &x), res(8, &caps), res(9, &body), res(10, &shapes),
+                res(4, &uni), res(5, &state), res(6, disp), res(7, &x), res(8, &caps), res(9, &body), res(10, &shapes),
             ],
         });
         // Her skin as a collider: its points, and where they are this frame
@@ -180,13 +166,13 @@ impl HairSim {
         });
         let (step, mesh_skin, mesh_push) = (pipe("cs_step"), pipe("cs_mesh_skin"), pipe("cs_mesh"));
         let sim = Sim {
-            count: np as u32, head: b.head, levels: nlev, nbody, uni, caps, ncaps: Mutex::new(0), g0, step, last: Mutex::new(None),
+            count: np as u32, head: b.head, levels: nlev, nbody, uni, caps, ncaps: Mutex::new(0), g0, step, last: Mutex::new(None), owed: Mutex::new(0.0),
             g1, mesh_skin, mesh_push, nmesh,
             motion: Mutex::new((BEND_TIP, DAMP, BEND_ROOT, LOOSE_AT)), air: Mutex::new(0.0), still: Mutex::new(0.0), hold: Mutex::new(0.0), time: Mutex::new(0.0),
             x, shapes, parents: b.parts.iter().map(|p| p.link[0]).collect(), halves: b.body.iter().map(|k| k.half).collect(),
             styles: b.parts.iter().map(|p| b.styles[p.link[1] as usize].clone()).collect(),
         };
-        HairSim { bind, disp, sim: Some(sim), bytes }
+        HairSim { sim: Some(sim), bytes }
     }
 
     /// How the hair moves: how far each link bends back toward its rest
@@ -268,7 +254,17 @@ impl HairSim {
         let since = s.last.lock().unwrap().replace(now).map(|t| (now - t).as_secs_f32());
         let dt = dt.or(since);
         let reset = dt.is_none_or(|d| d > 0.25);
-        let steps = if reset { 1 } else { ((dt.unwrap_or(0.0) * 60.0).round() as u32).clamp(1, MAX_STEPS) };
+        // Whole 60 Hz steps of the time owed, the rest carried to the next
+        // frame: a frame shorter than a step may take none.
+        let steps = {
+            let mut owed = s.owed.lock().unwrap();
+            if reset { *owed = 0.0; 1 } else {
+                let t = *owed + dt.unwrap_or(0.0) * 60.0;
+                let n = (t.floor() as u32).min(MAX_STEPS);
+                *owed = if n == MAX_STEPS { 0.0 } else { t - n as f32 };
+                n
+            }
+        };
         let (bend_tip, damp, bend_root, loose_at) = *s.motion.lock().unwrap();
         let air = *s.air.lock().unwrap();
         let still = *s.still.lock().unwrap();

@@ -24,7 +24,19 @@ mod colliders;
 mod sim;
 
 pub use colliders::{body_shapes, BodyShape};
+pub(crate) use colliders::{shapes_for, Kind};
 pub use sim::{HairSim, HairSnapshot};
+pub(crate) use build::Built;
+
+/// Lays out `c`'s hair, at most `budget` particles; `None` for no hair.
+pub(crate) fn plan(c: &crate::character::format::VChar, budget: usize) -> Option<Built> { build::build(c, budget) }
+
+impl Built {
+    /// Particles laid out.
+    pub(crate) fn count(&self) -> u32 { self.parts.len() as u32 }
+    /// Three u32 a vertex (see [`crate::character::swing`]).
+    pub(crate) fn bind(&self) -> &[u32] { &self.bind }
+}
 
 /// Lattice cell, metres (grown if a character would need over 65535 particles).
 pub(super) const VOXEL: f32 = 0.025;

@@ -264,7 +264,7 @@ impl Xr {
             let adapter = wgpu_instance.create_adapter_from_hal(exposed);
             let (device, queue) = adapter.create_device_from_hal(
                 open,
-                &wgpu::DeviceDescriptor { label: Some("xr"), required_features: features, required_limits: wgpu::Limits::default(), memory_hints: wgpu::MemoryHints::MemoryUsage },
+                &wgpu::DeviceDescriptor { label: Some("xr"), required_features: features, required_limits: wgpu::Limits { max_storage_buffers_per_shader_stage: adapter.limits().max_storage_buffers_per_shader_stage.min(16), ..wgpu::Limits::default() }, memory_hints: wgpu::MemoryHints::MemoryUsage },
                 None,
             )?;
 

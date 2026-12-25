@@ -4,6 +4,7 @@
 
 #[cfg(feature = "character-pack")]
 pub mod build;
+pub mod cloth_sim;
 pub mod clip;
 mod clips;
 pub mod format;
@@ -14,6 +15,7 @@ pub mod masks;
 pub mod pack;
 mod pose;
 pub mod skeleton;
+pub mod swing;
 pub mod tex;
 mod types;
 

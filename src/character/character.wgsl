@@ -59,6 +59,43 @@ struct Material {
 @group(0) @binding(8) var<storage, read> hair_bind: array<u32>;
 @group(0) @binding(9) var<storage, read> hair_disp: array<vec4<f32>>;
 
+// Where vertex `vi` is swung to, world space, off where its skin carries it:
+// its particles' offsets, blended by its weights (none off the hair).
+fn swung(vi: u32) -> vec3<f32> {
+    if (vi * 3u + 2u >= arrayLength(&hair_bind)) { return vec3<f32>(0.0); }
+    let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
+    if (hw.x == 0.0) { return vec3<f32>(0.0); }
+    let a = hair_bind[vi * 3u];
+    let b = hair_bind[vi * 3u + 1u];
+    return hair_disp[a & 0xffffu].xyz * hw.x + hair_disp[a >> 16u].xyz * hw.y
+         + hair_disp[b & 0xffffu].xyz * hw.z + hair_disp[b >> 16u].xyz * hw.w;
+}
+
+// The normal of vertex `vi`: `n` (skinned) turned as its particles have
+// turned since rest where they have (cloth: `disp.w` 1, its turn in disp's
+// second half, see cloth.wgsl cs_show), so the garment's own folds and
+// detail ride along; else `n`.
+fn swung_normal(vi: u32, n: vec3<f32>) -> vec3<f32> {
+    if (vi * 3u + 2u >= arrayLength(&hair_bind)) { return n; }
+    let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
+    if (hw.x == 0.0) { return n; }
+    let a = hair_bind[vi * 3u];
+    let b = hair_bind[vi * 3u + 1u];
+    var ids = array<u32, 4>(a & 0xffffu, a >> 16u, b & 0xffffu, b >> 16u);
+    let turns = arrayLength(&hair_disp) / 2u;
+    var sum = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        if (hair_disp[ids[k]].w < 0.5) { continue; }
+        let q = hair_disp[turns + ids[k]];
+        // q and -q are the same turn: blend them all on one side.
+        sum += select(-q, q, dot(q, sum) >= 0.0) * hw[k];
+    }
+    if (dot(sum, sum) < 1e-12) { return n; }
+    let q = normalize(sum);
+    let t = 2.0 * cross(q.xyz, n);
+    return n + q.w * t + cross(q.xyz, t);
+}
+
 @group(1) @binding(0) var t_base: texture_2d<f32>;
 @group(1) @binding(1) var t_nrm: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
@@ -111,6 +148,10 @@ struct VOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    // For the debug views (scene.look.w): how far her sims swung this vertex,
+    // and its main particle (u32 max: none).
+    @location(3) swing: vec3<f32>,
+    @location(4) @interpolate(flat) part: u32,
 };
 
 fn oct_decode(e: vec2<f32>) -> vec3<f32> {
@@ -127,17 +168,11 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     let m = scene.model * skin;
     var world = (m * vec4<f32>(v.pos, 1.0)).xyz;
-    let n = (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz;
-    // Hair swung off where the head carries it, by its nearest particles.
-    if (vi * 3u + 2u < arrayLength(&hair_bind)) {
-        let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
-        if (hw.x > 0.0) {
-            let a = hair_bind[vi * 3u];
-            let b = hair_bind[vi * 3u + 1u];
-            world += hair_disp[a & 0xffffu].xyz * hw.x + hair_disp[a >> 16u].xyz * hw.y
-                   + hair_disp[b & 0xffffu].xyz * hw.z + hair_disp[b >> 16u].xyz * hw.w;
-        }
-    }
+    // Hair and cloth swung off where her skin carries them, by their nearest
+    // particles (cloth's facing its own way).
+    let n = swung_normal(vi, (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz);
+    let swing = swung(vi);
+    world += swing;
     // Pressed in by fingertips: wherever a finger reaches below this layer,
     // the layer moves in (along her body's normal there, the same for every
     // vertex so hard edges stay joined) to meet it: skin a little, a loose
@@ -189,15 +224,18 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
     o.world = world;
     o.normal = n;
     o.uv = v.uv;
+    o.swing = swing;
+    o.part = 0xffffffffu;
+    if (vi * 3u + 2u < arrayLength(&hair_bind) && unpack4x8unorm(hair_bind[vi * 3u + 2u]).x > 0.0) { o.part = hair_bind[vi * 3u] & 0xffffu; }
     return o;
 }
 
-// Into the shadow map: skinned, no dents.
+// Into the shadow map: skinned and swung, no dents.
 @vertex
-fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
+fn vs_shadow(v: VIn, @builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
-    return lights.shadow * (scene.model * skin * vec4<f32>(v.pos, 1.0));
+    return lights.shadow * vec4<f32>((scene.model * skin * vec4<f32>(v.pos, 1.0)).xyz + swung(vi), 1.0);
 }
 
 // Cutouts (her hair) into the shadow map: swung by the hair sim as vs_main
@@ -213,15 +251,7 @@ fn vs_shadow_cut(v: VIn, @builtin(vertex_index) vi: u32) -> ShadowCut {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     var world = (scene.model * skin * vec4<f32>(v.pos, 1.0)).xyz;
-    if (vi * 3u + 2u < arrayLength(&hair_bind)) {
-        let hw = unpack4x8unorm(hair_bind[vi * 3u + 2u]);
-        if (hw.x > 0.0) {
-            let a = hair_bind[vi * 3u];
-            let b = hair_bind[vi * 3u + 1u];
-            world += hair_disp[a & 0xffffu].xyz * hw.x + hair_disp[a >> 16u].xyz * hw.y
-                   + hair_disp[b & 0xffffu].xyz * hw.z + hair_disp[b >> 16u].xyz * hw.w;
-        }
-    }
+    world += swung(vi);
     var o: ShadowCut;
     o.clip = lights.shadow * vec4<f32>(world, 1.0);
     o.uv = v.uv;
@@ -533,5 +563,42 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     }
     var rgb = aces(lit * scene.params.x);
     if (scene.look.x > 0.5) { rgb = display(lit * scene.params.x); }
+    if (scene.look.w > 0.5) { rgb = debug_view(u32(scene.look.w + 0.5), i, front, n, key_shadow); }
     return vec4<f32>(rgb, base.a);
+}
+
+// scene.look.w (CharacterGpu::debug_view), to see what makes a surface look
+// as it does: 1 clay (its smooth normal, grey, key and fill, no texture or
+// shadow), 2 facets (clay by each triangle's own normal: the geometry's
+// dents), 3 the shaded normal (normal map on) as colour, 4 the key light's
+// shadow alone, 5 how far her sims swung it (blue 0, green 2 cm, red 8 cm+),
+// 6 its main particle (a colour each; grey none), 7 the swing's contours
+// (each axis a colour, a band every 5 mm: a smooth offset field draws
+// smooth bands, whatever the mesh).
+fn debug_view(mode: u32, i: VOut, front: bool, shaded: vec3<f32>, key_shadow: f32) -> vec3<f32> {
+    let clay = vec3<f32>(0.6);
+    var g = normalize(i.normal);
+    if (!front) { g = -g; }
+    if (mode == 2u) { g = normalize(cross(dpdx(i.world), dpdy(i.world))); if (dot(g, cam.eye.xyz - i.world) < 0.0) { g = -g; } }
+    let lit = clay * (max(dot(g, normalize(scene.key_dir.xyz)), 0.0) * 0.8 + max(dot(g, normalize(scene.fill_dir.xyz)), 0.0) * 0.3 + 0.15);
+    switch mode {
+        case 1u, 2u: { return lit; }
+        case 3u: { return shaded * 0.5 + 0.5; }
+        case 4u: { return vec3<f32>(key_shadow); }
+        case 5u: {
+            let t = clamp(length(i.swing) / 0.08, 0.0, 1.0);
+            return select(mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), (t - 0.25) / 0.75), mix(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), t / 0.25), t < 0.25) * (0.4 + 0.6 * lit / 0.6);
+        }
+        case 6u: {
+            if (i.part == 0xffffffffu) { return lit; }
+            var h = i.part * 2654435761u; h ^= h >> 15u; h *= 2246822519u; h ^= h >> 13u;
+            return vec3<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 255.0 * (0.4 + 0.6 * lit / 0.6);
+        }
+        case 7u: {
+            if (dot(i.swing, i.swing) == 0.0) { return lit; }
+            let b = step(vec3<f32>(0.5), fract(i.swing / 0.005));
+            return (0.25 + 0.75 * b) * (0.4 + 0.6 * lit / 0.6);
+        }
+        default: { return lit; }
+    }
 }

@@ -36,6 +36,8 @@ pub fn pack_cached(dir: &Path, budget_scale: f32, cache: Option<&Path>) -> std::
     let weights: Vec<f32> = slice(&blob, &st["weights"]);
     let n = pos.len() / 3;
     let mut c = VChar { positions: pos.chunks(3).map(|p| [p[0], p[1], p[2]]).collect(), ..Default::default() };
+    // Painted cloth (docs/specs/02-cloth.md), when any mesh has some.
+    if !st["cloth"].is_null() { c.cloth = slice(&blob, &st["cloth"]); }
 
     // Indices, and each vertex's UDIM tile from the first triangle using it.
     let mut tile = vec![None::<(f32, f32)>; n];

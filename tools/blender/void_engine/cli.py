@@ -28,6 +28,11 @@ def _open(cfg):
     if os.path.normcase(os.path.abspath(bpy.data.filepath or "")) != os.path.normcase(blend):
         print("VOID opening", blend)
         bpy.ops.wm.open_mainfile(filepath=blend)
+    # A file saved mid-sculpt or mid-edit opens that way, and the bake's and
+    # export's object operators then fail their polls.
+    if bpy.context.mode != "OBJECT" and bpy.context.view_layer.objects.active:
+        print("VOID leaving", bpy.context.mode, "for object mode")
+        bpy.ops.object.mode_set(mode="OBJECT")
 
 
 def _hooks(cfg):

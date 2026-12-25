@@ -37,7 +37,9 @@ impl Blender {
 
     fn command(&self, cmd: &str, args: &[&str]) -> Command {
         let mut c = Command::new(&self.exe);
-        c.arg("-b").arg(&self.blend).arg("-P").arg(&self.cli).arg("--").arg(cmd).arg(&self.cfg).args(args);
+        // A script's exception fails the run (Blender exits 0 otherwise, and
+        // the stages after it would pack the last run's files).
+        c.arg("-b").arg(&self.blend).args(["--python-exit-code", "1"]).arg("-P").arg(&self.cli).arg("--").arg(cmd).arg(&self.cfg).args(args);
         c
     }
 

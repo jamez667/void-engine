@@ -50,13 +50,15 @@ impl CharacterGpu {
     }
 
     /// Reset positions and apply morph `weights` (index = morph order in
-    /// the file), and step her hair ([`crate::character::hair_sim::HairSim`]).
+    /// the file), and step her hair ([`crate::character::hair_sim::HairSim`])
+    /// and cloth ([`crate::character::cloth_sim::ClothSim`]).
     /// Must be encoded after [`CharacterGpu::upload`] and before any pass
     /// that draws.
     pub fn encode_morphs(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, weights: &[f32]) {
         enc.copy_buffer_to_buffer(&self.pos_base, 0, &self.pos_work, 0, self.pos_bytes);
         self.encode_deltas(queue, enc, weights);
         self.hair.encode(queue, enc, self.hair_dt);
+        if let Some(cloth) = &self.cloth { cloth.encode(queue, enc, self.hair_dt, &self.hidden); }
     }
 
     fn encode_deltas(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, weights: &[f32]) {

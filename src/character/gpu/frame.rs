@@ -23,7 +23,7 @@ impl CharacterGpu {
             front_dir: v4(light.front_dir, 0.0), front_col: v4(light.front_col, 0.0),
             sky: v4(light.sky, 0.0), ground: v4(light.ground, 0.0),
             params: [light.exposure, if self.samples > 1 { 1.0 } else { 0.0 }, if self.premultiply_cutout { 1.0 } else { 0.0 }, if light.self_shadow { 1.0 } else { 0.0 }],
-            look: [if light.display_lut { 1.0 } else { 0.0 }, light.cutout_soft.clamp(0.0, 1.0), light.env_spec.max(0.0), 0.0],
+            look: [if light.display_lut { 1.0 } else { 0.0 }, light.cutout_soft.clamp(0.0, 1.0), light.env_spec.max(0.0), self.debug_view as f32],
         };
         queue.write_buffer(&self.scene, 0, bytemuck::bytes_of(&s));
         self.soft_on.store(light.cutout_soft > 0.0, std::sync::atomic::Ordering::Relaxed);

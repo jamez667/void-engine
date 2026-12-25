@@ -18,7 +18,7 @@ const MESH_CELL: f32 = 0.015;
 
 /// How a [`BODY`] collider is shaped.
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     /// An ellipsoid square to her (bind x, y, z): the head, the torso.
     Round,
     /// A capsule standing up: the neck.
@@ -33,6 +33,9 @@ enum Kind {
     /// the neck's foot, between the shoulder joints: the upper chest and
     /// back, whatever bone carries that skin.
     Band,
+    /// No shape: only stops the bone above from taking this one's skin (a
+    /// list that ends at the waist).
+    Stop,
 }
 /// Her body's colliders: the bone whose skin each is fitted to (with every
 /// bone under it that isn't one of these; an arm's own skin only), carrying
@@ -144,9 +147,12 @@ fn ridge(skin: &[Vec3], a: Vec3, b: Vec3) -> Option<(Vec3, Mat3, f32)> {
 
 /// Colliders fitted to her skin around each [`BODY`] bone, then a ball for
 /// each shoulder.
-pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
+pub fn body_shapes(c: &VChar) -> Vec<BodyShape> { shapes_for(c, &BODY) }
+
+/// Colliders fitted to her skin around each listed bone (see [`BODY`]).
+pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape> {
     let named = |n: &str| c.bones.iter().position(|b| b.name == n);
-    let groups: Vec<Option<usize>> = BODY.iter().map(|(n, _, _)| named(n)).collect();
+    let groups: Vec<Option<usize>> = list.iter().map(|(n, _, _)| named(n)).collect();
     // Each bone's group: its own, or its nearest ancestor's.
     let of: Vec<Option<usize>> = (0..c.bones.len()).map(|mut b| loop {
         if let Some(g) = groups.iter().position(|x| *x == Some(b)) { break Some(g); }
@@ -160,19 +166,20 @@ pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
             for &v in &c.indices[s.first as usize..(s.first + s.count) as usize] { skin[v as usize] = true; }
         }
     }
-    let mut pts: Vec<Vec<Vec3>> = vec![Vec::new(); BODY.len()];
+    let mut pts: Vec<Vec<Vec3>> = vec![Vec::new(); list.len()];
     for (v, pv) in c.vertices.iter().enumerate() {
         if !skin[v] { continue; }
         let (j, _) = pv.joints.iter().zip(pv.weights).max_by_key(|(_, w)| *w).unwrap();
         let Some(g) = of.get(*j as usize).copied().flatten() else { continue };
-        // An arm's own skin only: its forearm and hand move on their own.
-        if BODY[g].1 == Kind::Along && !c.bones[*j as usize].name.starts_with("upper_arm") { continue; }
+        // A limb's own skin only (an upper arm's, not its forearm's and
+        // hand's): bones named as its bone is, up to the first '.'.
+        if list[g].1 == Kind::Along && !c.bones[*j as usize].name.starts_with(list[g].0.split('.').next().unwrap_or("")) { continue; }
         pts[g].push(Vec3::from(c.positions[v]));
     }
     let joint = |n: &str| named(n).map(|b| Vec3::new(c.bones[b].rest[12], c.bones[b].rest[13], c.bones[b].rest[14]));
     let all: Vec<Vec3> = (0..c.positions.len()).filter(|v| skin[*v]).map(|v| Vec3::from(c.positions[v])).collect();
-    let mut shapes: Vec<BodyShape> = pts.iter().zip(&groups).zip(BODY).filter_map(|((p, bone), (name, kind, tall))| {
-        let shape = if kind == Kind::Ridge {
+    let mut shapes: Vec<BodyShape> = pts.iter().zip(&groups).zip(list.iter().copied()).filter_map(|((p, bone), (name, kind, tall))| {
+        let shape = if kind == Kind::Stop { None } else if kind == Kind::Ridge {
             let arm = joint(&format!("upper_arm.bend{}", &name[name.len() - 2..]));
             joint("neck").zip(arm).and_then(|(a, b)| ridge(&all, a, b))
         } else if kind == Kind::Band {
@@ -185,7 +192,7 @@ pub fn body_shapes(c: &VChar) -> Vec<BodyShape> {
     }).collect();
     // The round of each shoulder, which the long upper-arm shape's tapered
     // end misses: a ball through the arm's skin near the shoulder joint.
-    for (k, (name, _, _)) in BODY.iter().enumerate() {
+    for (k, (name, _, _)) in list.iter().enumerate() {
         let Some(bone) = groups[k].filter(|_| name.starts_with("upper_arm")) else { continue };
         let r = &c.bones[bone].rest;
         let joint = Vec3::new(r[12], r[13], r[14]);

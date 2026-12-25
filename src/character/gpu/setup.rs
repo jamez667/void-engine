@@ -3,8 +3,10 @@
 
 use wgpu::util::DeviceExt;
 
-use crate::character::format::{TexFormat, VChar};
-use crate::character::hair_sim::HairSim;
+use crate::character::format::{TexFormat, VChar, MAT_DOUBLE_SIDED};
+use crate::character::cloth_sim::{self, ClothRole, ClothSim};
+use crate::character::hair_sim::{self, HairSim};
+use crate::character::swing::{self, Swing, MAX_PARTICLES};
 
 use super::{
     CamU, CharacterGpu, LightsU, MatU, SceneU, SURF_STOCK, CAM_STRIDE, DENTS_SIZE, DEPTH_FORMAT, LUT_SIZE, MAX_VIEWS, MORPH_STRIDE, SHADOW_SIZE,
@@ -85,10 +87,15 @@ pub struct CharacterGpuOpts {
     /// compiler specifically on `fs_masked`'s `sample_mask` output, so mobile
     /// turns this off. Desktop is unaffected: this defaults to `true`.
     pub sample_mask: bool,
+    /// Which materials are cloth (docs/specs/02-cloth.md): each material's
+    /// name to its [`ClothRole`]. `None` (the default) for no cloth sim;
+    /// it's also skipped on a device short of storage buffers, as the hair's
+    /// is, and every garment is then skinned as exported.
+    pub cloth: Option<fn(&str) -> ClothRole>,
 }
 
 impl Default for CharacterGpuOpts {
-    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true } }
+    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true, cloth: None } }
 }
 
 impl CharacterGpu {
@@ -110,6 +117,16 @@ impl CharacterGpu {
             }
         }
         f
+    }
+
+    /// Limits to create the device with: wgpu's defaults, but every storage
+    /// buffer the adapter has per shader stage (up to 16). A device reports
+    /// the limits it was asked for, not the adapter's, and the defaults' 8 is
+    /// under what the hair sim needs (see `new_with`), so a device made with
+    /// plain defaults runs her with no hair physics.
+    pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+        let most = adapter.limits().max_storage_buffers_per_shader_stage.min(16);
+        wgpu::Limits { max_storage_buffers_per_shader_stage: most, ..wgpu::Limits::default() }
     }
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, c: &VChar, color: wgpu::TextureFormat, samples: u32) -> Self {
@@ -175,9 +192,18 @@ impl CharacterGpu {
         // groups (see `hair_sim::sim`), over wgpu's default-limits guarantee
         // of 8; skip it on `opts.hair_sim == false` or a device that falls
         // short, same as having no hair at all (rigid skin, no physics).
-        let hair_sim_enabled = opts.hair_sim && device.limits().max_storage_buffers_per_shader_stage >= 10;
-        let hair = HairSim::new(device, c, &scene, &bones, hair_sim_enabled);
-        gpu_bytes += hair.bytes;
+        // Cloth is laid out first (up to half the particles) and the hair
+        // takes what's left; in the index space, hair's come first (`swing`).
+        let sims = device.limits().max_storage_buffers_per_shader_stage >= 10;
+        let cloth_plan = opts.cloth.filter(|_| sims).and_then(|role| cloth_sim::plan(c, role, MAX_PARTICLES / 2));
+        let nc = cloth_plan.as_ref().map_or(0, |b| b.count());
+        let hair_plan = if opts.hair_sim && sims { hair_sim::plan(c, MAX_PARTICLES - nc as usize) } else { None };
+        let nh = hair_plan.as_ref().map_or(0, |b| b.count());
+        let bind = swing::merge(&[(hair_plan.as_ref().map_or(&[][..], |b| b.bind()), nh), (cloth_plan.as_ref().map_or(&[][..], |b| b.bind()), nc)]);
+        let swing = Swing::new(device, &bind, nh + nc);
+        let hair = HairSim::new(device, hair_plan, &scene, &bones, &swing.disp);
+        let cloth = cloth_plan.map(|b| ClothSim::new(device, b, &scene, &bones, &swing.disp, nh));
+        gpu_bytes += swing.bytes + hair.bytes + cloth.as_ref().map_or(0, |s| s.bytes);
         let morph_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char morph params"), size: MORPH_STRIDE * c.morphs.len().max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         // Textures.
@@ -257,7 +283,7 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                // The hair sim's swing, for the cutout shadow pass.
+                // The hair sim's swing, for the shadow passes.
                 wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
@@ -268,8 +294,8 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 1, resource: scene.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: bones.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: swing.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: swing.disp.as_entire_binding() },
             ],
         });
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -292,11 +318,11 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&lut.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut_smp) },
-                wgpu::BindGroupEntry { binding: 8, resource: hair.bind.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: hair.disp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: swing.bind.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: swing.disp.as_entire_binding() },
             ],
         });
-        let (mats, mat_bufs): (Vec<_>, Vec<_>) = c.materials.iter().map(|m| {
+        let (mut mats, mat_bufs): (Vec<(wgpu::BindGroup, u32)>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
                 contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: [SURF_STOCK[0], if m.rough_tex >= 0 { 1.0 } else { 0.0 }, 0.0, 0.0] }),
@@ -315,6 +341,8 @@ impl CharacterGpu {
             });
             ((bg, m.flags), u)
         }).unzip();
+        // Simulated cloth folds over and shows its back: drawn two sided.
+        for m in cloth.iter().flat_map(|c| c.materials()) { mats[m as usize].1 |= MAT_DOUBLE_SIDED; }
         let plain = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat plain"),
@@ -443,8 +471,8 @@ impl CharacterGpu {
         CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
             mat_colors: c.materials.iter().map(|m| m.color).collect(),
-            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false,
-            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false, debug_view: 0,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 }
@@ -532,7 +560,7 @@ mod tests {
             // the 6-texel block minimum): 1 block * 16 bytes.
             mips: vec![vec![0; 64], vec![0; 16]],
         }]);
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
     }
 
     #[test]
@@ -569,7 +597,7 @@ mod tests {
     fn character_gpu_builds_with_shadows_off() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
     }
 
     /// The default path (`shadows: true`, same as plain `new`) still builds, so this option
@@ -587,6 +615,6 @@ mod tests {
     fn character_gpu_builds_with_sample_mask_off_at_4x_msaa() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
     }
 }

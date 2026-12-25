@@ -166,6 +166,10 @@ pub struct VChar {
     pub bones: Vec<Bone>,
     pub morphs: Vec<Morph>,
     pub clips: Vec<Clip>,
+    /// Each vertex's cloth tag (0 none, 255 fully loose), painted on a
+    /// garment where it should hang free (docs/specs/02-cloth.md); empty for
+    /// a file with none. After the clips, so any version reads without it.
+    pub cloth: Vec<u8>,
 }
 
 fn w32(w: &mut impl Write, v: u32) -> io::Result<()> { w.write_all(&v.to_le_bytes()) }
@@ -228,6 +232,7 @@ impl VChar {
             w32(w, c.frames)?;
             wpod(w, &c.data)?;
         }
+        if !self.cloth.is_empty() { wpod(w, &self.cloth)?; }
         Ok(())
     }
 
@@ -278,6 +283,10 @@ impl VChar {
             let frames = r32(r)?;
             c.clips.push(Clip { name, fps: fps[0], frames, data: rpod(r)? });
         }
+        c.cloth = match rpod(r) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Vec::new(),
+            v => v?,
+        };
         Ok(c)
     }
 
@@ -367,6 +376,7 @@ mod tests {
             bones: vec![Bone { name: "hip".into(), parent: -1, rest: [0.5; 16] }],
             morphs: vec![Morph { name: "AA".into(), entries: vec![[0, 1, 2]] }],
             clips: vec![Clip { name: "idle".into(), fps: 30.0, frames: 1, data: vec![0.0; 10] }],
+            cloth: vec![200],
         };
         let mut buf = Vec::new();
         c.write(&mut buf).unwrap();
@@ -454,6 +464,18 @@ mod tests {
         assert_eq!(d.clips[0].data, c.clips[0].data);
         assert!(VChar::read(&mut b.as_slice()).is_err(), "a stream can't find the textures");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cloth_tags_round_trip_and_files_without_them_read() {
+        let c = VChar { positions: vec![[0.0; 3]; 3], cloth: vec![0, 128, 255], ..Default::default() };
+        let mut buf = Vec::new();
+        c.write(&mut buf).unwrap();
+        assert_eq!(VChar::read(&mut buf.as_slice()).unwrap().cloth, c.cloth);
+        let bare = VChar { cloth: Vec::new(), ..c };
+        buf.clear();
+        bare.write(&mut buf).unwrap();
+        assert!(VChar::read(&mut buf.as_slice()).unwrap().cloth.is_empty());
     }
 
     #[test]

@@ -11,6 +11,8 @@ def write(out, g, bone_json, morphs, clips=()):
     def put(key, arr):
         off[key] = [len(blob), arr.nbytes]; blob.extend(np.ascontiguousarray(arr).tobytes())
     put("pos", g.P); put("nrm", g.N); put("uv", g.UV.astype(np.float32)); put("joints", g.J.astype(np.uint16)); put("weights", g.W.astype(np.float32))
+    painted = getattr(g, "C", None) is not None and g.C.any()
+    if painted: put("cloth", g.C.astype(np.uint8))
     sub_json = []
     for mi in sorted(g.subs):
         ix = np.concatenate(g.subs[mi]).astype(np.uint32)
@@ -25,7 +27,8 @@ def write(out, g, bone_json, morphs, clips=()):
         for name, fps, fr in clips:
             put("clip_" + name, np.array(fr, np.float32))
             man["clips"].append({"name": name, "fps": fps, "frames": len(fr), "data": off["clip_" + name]})
-    man["streams"] = {k: off[k] for k in ("pos", "nrm", "uv", "joints", "weights")}
+    man["streams"] = {k: off[k] for k in ("pos", "nrm", "uv", "joints", "weights") + (("cloth",) if painted else ())}
+    if painted: print("VCX cloth painted", int((g.C > 0).sum()), "vertices")
     open(os.path.join(out, "data.bin"), "wb").write(blob)
     json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
     print("VCX done verts", len(g.P), "tris", sum(s["count"] for s in sub_json) // 3, "bytes", len(blob))

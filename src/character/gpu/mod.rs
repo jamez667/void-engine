@@ -6,6 +6,7 @@
 //! window, an offscreen PNG target, or an OpenXR eye.
 
 use super::format::Submesh;
+use super::cloth_sim::ClothSim;
 use super::hair_sim::HairSim;
 
 mod draw;
@@ -125,6 +126,10 @@ pub struct CharacterGpu {
     /// feeds it to `UpdateLayeredWindow`, which wants it premultiplied, so
     /// it's the one caller that sets this.
     pub premultiply_cutout: bool,
+    /// A debug view in place of her shading (0 off; character.wgsl
+    /// `debug_view` lists the rest: clay, facets, normals, shadow, swing,
+    /// particles, contours).
+    pub debug_view: u32,
     submeshes: Vec<Submesh>,
     opaque: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
@@ -155,7 +160,9 @@ pub struct CharacterGpu {
     lut: wgpu::Texture,
     /// Her hair's physics, stepped in [`CharacterGpu::encode_morphs`].
     pub hair: HairSim,
-    /// Seconds per frame for the hair (offline renders); `None` for the wall clock.
+    /// Her cloth's (`None`: no cloth, or `CharacterGpuOpts::cloth` unset), after the hair.
+    pub cloth: Option<ClothSim>,
+    /// Seconds per frame for the hair and cloth (offline renders); `None` for the wall clock.
     pub hair_dt: Option<f32>,
     pos_bytes: u64,
     pub samples: u32,
