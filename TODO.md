@@ -1224,7 +1224,7 @@ type is a security boundary.*
 
 ### Still to do
 
-- [ ] mini-miner-2 adopts `InputQueue`, which fixes the command-loss path.
+- [x] mini-miner-2 adopts `InputQueue`, which fixes the command-loss path. (Done in mini-miner-2 `e3586b8`: `net/host.rs` inbox is an `InputQueue`.)
 - [ ] void-claim migrates `InputPacket`, deleting the 46 latch lines.
 
 ## The single-node ceiling (2026-09-11)
@@ -1632,7 +1632,9 @@ number where it bites, a statement of where it does not.
       before multiplying and asserts; none of R4's ten preserved method
       signatures change.*
 
-- [ ] **T9 — a walker tunnels through a wall at one tile per tick.**
+- [x] **T9 — a walker tunnels through a wall at one tile per tick.**
+      **Fixed (2026-12-25 audit):** `walk.rs` resolves the move in pieces of at
+      most `MAX_COLLIDE_STEP` (0.5); `collide` is `FnMut`. Original notes below.
       MEASURED, not fixed. `tile_collide` resolves by overlap push, not by
       sweeping the movement segment, and `integrate_walker` applies the
       full step before handing the final position over. A step that lands
@@ -1658,7 +1660,8 @@ number where it bites, a statement of where it does not.
       `tile_collide` to take the pre-move position, which is an API
       change.*
 
-- [ ] **T10 — key release edges are recorded but unreadable.** `InputState`
+- [x] **T10 — key release edges are recorded but unreadable.**
+      **Fixed:** `InputState::key_released`/`mouse_released` exist, with tests. `InputState`
       maintains `keys_released`, writes it, and clears it on the same
       one-step schedule as `keys_pressed` — but exposes **no accessor**.
       `mouse_buttons_released` is at least a `pub` field; the keyboard half
@@ -1669,8 +1672,9 @@ number where it bites, a statement of where it does not.
       `key_pressed`. Relevant to the replay-driver case `Cargo.toml`
       explicitly keeps `winit` unconditional for.*
 
-- [ ] **T11 — a sub-frame tap reports `key_pressed` but never
-      `key_down`.** Measured: press and release within one frame yields
+- [x] **T11 — a sub-frame tap reports `key_pressed` but never
+      `key_down`.** **Fixed:** documented on `key_pressed`.
+      Measured: press and release within one frame yields
       `key_pressed == true`, `key_down == false`. This is *correct* — the
       press is not lost — but logic shaped as
       `if key_pressed(K) { start_hold() }` followed by `while key_down(K)`
@@ -1680,7 +1684,11 @@ number where it bites, a statement of where it does not.
       *Documentation, not a code change: a note on `key_pressed` saying the
       press may already be over.*
 
-- [ ] **T3 — `Batch` capacity ratchets to its high-water mark forever.**
+- [ ] **T3 — GPU vertex/index buffers ratchet to their high-water mark forever.**
+      **Status (2026-12-25):** the CPU half is fixed — `Batch::clear` decays
+      capacity after `DECAY_FRAMES` quiet frames. Still open: `upload_batch`
+      (`renderer/frame.rs`) only ever grows `vcap`/`icap`, so the GPU buffers
+      stay pinned after a spike. Original (pre-fix) notes below.
       MEASURED, not fixed. `Batch::clear` clears length but never
       capacity, and nothing shrinks the three `Batch` instances the
       renderer owns (`batch`, `offscreen_batch`, `mask_batch`).
