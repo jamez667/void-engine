@@ -23,7 +23,7 @@
 //! is the caller's, because which pairs are worth testing and which shapes
 //! they are is a game's business.
 //! [`crate::physics3d::solver::solve_warm`] takes the contact list that
-//! comes out, plus a [`ContactCache`] the caller holds across ticks so
+//! comes out, plus a [`ContactCache`](crate::physics3d::ContactCache) the caller holds across ticks so
 //! contact impulses carry over instead of rebuilding from zero each step;
 //! [`crate::physics3d::solver::solve`] is the cold equivalent for a caller
 //! that does not want that.

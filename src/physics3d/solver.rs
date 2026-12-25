@@ -187,7 +187,7 @@ struct WarmPoint {
 ///
 /// # Why local frame
 ///
-/// See [`WarmPoint::local`].
+/// See `WarmPoint::local`.
 ///
 /// # Why not friction
 ///
@@ -306,7 +306,7 @@ fn local_point(pos_a: DVec3, rot_a: Quat, point: DVec3) -> DVec3 {
 /// 1. Wake pass.
 /// 2. INIT — prime every contact's bounce target from this tick's
 ///    (pre-warm-start) velocity. Must run before any impulse, including
-///    the warm-started one; see [`prime`].
+///    the warm-started one; see `prime`.
 /// 3. WARM — apply each matched contact's remembered normal impulse.
 /// 4. Iterate — the ordinary sequential-impulse passes.
 /// 5. `correct_penetration` — unchanged; now also skips sleeping bodies

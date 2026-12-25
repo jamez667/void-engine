@@ -41,9 +41,9 @@ impl Grade {
     /// `c` (0 to 1 a channel) through the look.
     pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
         let mut c = c.map(|v| (v - 0.5) * self.contrast + 0.5);
-        for i in 0..3 {
-            let v = self.gain[i] * (c[i] + self.lift[i] * (1.0 - c[i]));
-            c[i] = v.max(0.0).powf(1.0 / self.gamma[i].max(0.01));
+        for (i, ch) in c.iter_mut().enumerate() {
+            let v = self.gain[i] * (*ch + self.lift[i] * (1.0 - *ch));
+            *ch = v.max(0.0).powf(1.0 / self.gamma[i].max(0.01));
         }
         let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         for v in c.iter_mut() {
@@ -52,9 +52,9 @@ impl Grade {
         // Split toning: the shadows towards one colour, the highlights
         // another, by how dark or bright.
         let (ws, wh) = (1.0 - smoothstep(0.0, 0.55, luma), smoothstep(0.45, 1.0, luma));
-        for i in 0..3 {
-            c[i] += (self.shadows[i] - 0.5) * ws * self.shadows_amount;
-            c[i] += (self.highlights[i] - 0.5) * wh * self.highlights_amount;
+        for (i, v) in c.iter_mut().enumerate() {
+            *v += (self.shadows[i] - 0.5) * ws * self.shadows_amount;
+            *v += (self.highlights[i] - 0.5) * wh * self.highlights_amount;
         }
         c.map(|v| v.clamp(0.0, 1.0))
     }

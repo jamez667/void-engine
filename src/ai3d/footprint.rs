@@ -94,7 +94,7 @@ mod tests {
         }
     }
 
-    fn clamp(t: &StackTuning, width: f64) -> Clamp {
+    fn clamp(_t: &StackTuning, width: f64) -> Clamp {
         Clamp { height: 0.47, target: 0.47, width, width_target: width }
     }
 

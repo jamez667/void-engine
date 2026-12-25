@@ -21,14 +21,14 @@
 //!
 //! # Chunks
 //!
-//! The volume is cut into cubes of [`CHUNK`] voxels a side. They are the unit
-//! of storage, and the unit a renderer rebuilds: [`VoxelVolume::take_dirty`]
+//! The volume is cut into cubes of [`CHUNK`](crate::voxel::CHUNK) voxels a side. They are the unit
+//! of storage, and the unit a renderer rebuilds: [`VoxelVolume::take_dirty`](crate::voxel::VoxelVolume::take_dirty)
 //! names the chunks an edit changed, including a neighbour whose boundary
 //! faces the edit exposed.
 //!
 //! Coordinates are integer voxel indices from the volume's minimum corner,
-//! `0..dims` on each axis. [`VoxelVolume::world_to_voxel`] and
-//! [`VoxelVolume::voxel_min`] convert to and from metres.
+//! `0..dims` on each axis. [`VoxelVolume::world_to_voxel`](crate::voxel::VoxelVolume::world_to_voxel) and
+//! [`VoxelVolume::voxel_min`](crate::voxel::VoxelVolume::voxel_min) convert to and from metres.
 
 use std::collections::{HashMap, HashSet};
 
