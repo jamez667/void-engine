@@ -15,10 +15,13 @@
 //! at least `opening` from the garment's openings (open-edge loops of `open_min` corners or
 //! more: cuffs, a waist, a rolled-up leg), so hidden skin stops short of where cloth can lift
 //! off in a pose. Covered triangles move to "<skin> under <garment>[,<garment>...]".
+//! Cut-out materials (lace, mesh: holes in the texture) and `except` ones (flowing cloth,
+//! anything seen through or up) never count as covering: skin hidden under them shows as a
+//! hole.
 
 use serde::Deserialize;
 
-use super::format::{Material, Submesh, VChar};
+use super::format::{Material, Submesh, VChar, MAT_CUTOUT};
 
 mod geom;
 pub use geom::{openings, ray_hits};
@@ -70,6 +73,10 @@ pub struct Cover {
     /// Or garments found by tag: "<prefix><item> | <piece> | <material>" where the piece's
     /// name contains one of `words` (case-insensitive) gives the garment "<prefix><item> | <piece>".
     pub garment_tags: Option<GarmentTags>,
+    /// Garment materials whose name contains one of these never cover (flowing cloth, sheer or
+    /// open pieces, a skirt she can be seen up); a garment left with none is dropped.
+    #[serde(default)]
+    pub except: Vec<String>,
     /// How close (m) the garment must be all round.
     pub reach: f64,
     /// The fewest corners an open-edge loop needs to be an opening (smaller ones are slivers).
@@ -83,7 +90,9 @@ pub struct Cover {
 #[serde(deny_unknown_fields)]
 pub struct GarmentTags {
     pub prefix: String,
-    pub words: Vec<String>,
+    /// None: every piece.
+    #[serde(default)]
+    pub words: Option<Vec<String>>,
 }
 
 fn default_opening() -> f64 { 0.08 }
@@ -181,7 +190,8 @@ pub fn tagged_garments(names: &[&str], t: &GarmentTags) -> Vec<String> {
         if !n.starts_with(t.prefix.as_str()) || parts.len() < 3 { continue; }
         let g = parts[..2].join(" | ");
         let piece = parts[1].to_lowercase();
-        if !out.contains(&g) && t.words.iter().any(|w| piece.contains(&w.to_lowercase())) { out.push(g); }
+        let tagged = t.words.as_ref().is_none_or(|ws| ws.iter().any(|w| piece.contains(&w.to_lowercase())));
+        if !out.contains(&g) && tagged { out.push(g); }
     }
     out
 }
@@ -204,8 +214,17 @@ pub fn cover(c: &mut VChar, cv: &Cover, log: &mut Vec<String>) -> std::io::Resul
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         garments.extend(tagged_garments(&refs, t));
     }
-    if garments.len() > 32 { return Err(invalid("more than 32 garments".into())); }
+    // Each garment's covering materials: none if any is cut out (it has holes), less `except`.
+    let parts_of = |g: &str| -> Vec<usize> {
+        let prefix = format!("{g} ");
+        let all: Vec<usize> = (0..names.len()).filter(|&k| names[k] == g || names[k].starts_with(&prefix)).collect();
+        if all.iter().any(|&k| c.materials[k].flags & MAT_CUTOUT != 0) { return Vec::new(); }
+        all.into_iter().filter(|&k| !cv.except.iter().any(|e| names[k].contains(e.as_str()))).collect()
+    };
+    let (garments, dropped): (Vec<String>, Vec<String>) = garments.into_iter().partition(|g| !parts_of(g).is_empty());
+    if garments.len() > 64 { return Err(invalid("more than 64 garments".into())); }
     log.push(format!("garments {garments:?}"));
+    log.push(format!("not covering (cut out, excepted or missing) {dropped:?}"));
     let dirs: Vec<[f64; 3]> = (0..DIRS).map(|i| {
         let a = i as f64 * (std::f64::consts::TAU / DIRS as f64);
         [a.cos(), 0.0, a.sin()]
@@ -214,11 +233,9 @@ pub fn cover(c: &mut VChar, cv: &Cover, log: &mut Vec<String>) -> std::io::Resul
     let mut skin_v: Vec<u32> = tris_of(c, &skin_mats).into_iter().flatten().collect();
     skin_v.sort_unstable();
     skin_v.dedup();
-    let mut bits = vec![0u32; c.positions.len()];
+    let mut bits = vec![0u64; c.positions.len()];
     for (g, gname) in garments.iter().enumerate() {
-        let prefix = format!("{gname} ");
-        let parts: Vec<usize> = (0..names.len()).filter(|&k| names[k] == *gname || names[k].starts_with(&prefix)).collect();
-        if parts.is_empty() { log.push(format!("no garment {gname}")); continue; }
+        let parts = parts_of(gname);
         let gi = tris_of(c, &parts);
         let tri: Vec<[[f64; 3]; 3]> = gi.iter().map(|t| t.map(|v| c.positions[v as usize].map(|x| x as f64))).collect();
         let holes = openings(&c.positions, &gi, cv.open_min);
@@ -242,7 +259,7 @@ pub fn cover(c: &mut VChar, cv: &Cover, log: &mut Vec<String>) -> std::io::Resul
         let hit = ray_hits(&origins, &dirs, &tri, cv.reach);
         let n = hit.iter().filter(|&&h| h).count();
         for (k, &v) in cand.iter().enumerate() {
-            if hit[k] { bits[v as usize] |= 1 << g; }
+            if hit[k] { bits[v as usize] |= 1u64 << g; }
         }
         log.push(format!("{gname}: {} opening corners; {n} of {} skin vertices clear of them covered", holes.len(), cand.len()));
     }
@@ -317,8 +334,11 @@ mod tests {
 
     #[test]
     fn tagged_garments_picks_legwear_pieces_once() {
-        let t = GarmentTags { prefix: "Outfit ".into(), words: vec!["jean".into(), "pant".into()] };
+        let t = GarmentTags { prefix: "Outfit ".into(), words: Some(vec!["jean".into(), "pant".into()]) };
         let names = ["Outfit A | Angie Jeans | denim", "Outfit A | Angie Jeans | rivet", "Outfit A | Shirt | silk", "Outfit B | Pants | x", "Memosy Legs"];
         assert_eq!(tagged_garments(&names, &t), vec!["Outfit A | Angie Jeans", "Outfit B | Pants"]);
+        let every = GarmentTags { words: None, ..t };
+        assert_eq!(tagged_garments(&names, &every), vec!["Outfit A | Angie Jeans", "Outfit A | Shirt", "Outfit B | Pants"]);
     }
 }
+

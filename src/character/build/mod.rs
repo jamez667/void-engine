@@ -46,7 +46,7 @@ impl std::str::FromStr for Stage {
 }
 
 /// Bumped whenever [`Masks::apply`] changes what it writes, so cached masked files redo.
-const MASKS_REV: u32 = 1;
+const MASKS_REV: u32 = 2;
 
 fn step<T>(name: &str, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     let t = Instant::now();

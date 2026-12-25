@@ -273,14 +273,17 @@ weighted `>= min_weight` on `bones` move to a new material `"<material><suffix>"
 |---|---|---|
 | `skin` | — | skin materials checked |
 | `garments` | `[]` | garment material names covering it |
-| `garment_tags` | none | `{ prefix, words }` — finds garments by tag instead: `"<prefix><item> \| <piece> \| ..."` where `piece` (case-insensitively) contains one of `words` |
+| `garment_tags` | none | `{ prefix, words }` — finds garments by tag instead: `"<prefix><item> \| <piece> \| ..."` where `piece` (case-insensitively) contains one of `words`, or with no `words` every piece |
+| `except` | `[]` | garment materials containing one of these never cover (flowing cloth, sheer or open pieces, a skirt she's seen up); a garment left with none is dropped |
 | `reach` | — | how close (m) the garment must be, all round |
 | `open_min` | — | fewest corners an open-edge loop needs to count as an opening (not a sliver) |
 | `opening` | `0.08` | kept clear (m) of those openings |
 
 A skin triangle moves to `"<skin> under <garment>[,<garment>...]"` when all three corners are
 covered: level rays out from the corner, in `DIRS` (16) directions, all hit a garment within
-`reach`, facing outward, and the corner is at least `opening` from any opening.
+`reach`, facing outward, and the corner is at least `opening` from any opening. A garment
+with a cut-out material (`MAT_CUTOUT`: lace, mesh) never covers: the skin would show through
+its holes as holes. At most 64 garments.
 
 ## 5. Notes
 

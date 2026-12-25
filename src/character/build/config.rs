@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(c.masks.split[0].suffix, " collar");
         let cover = c.masks.cover.as_ref().unwrap();
         assert_eq!(cover.opening, 0.08);
-        assert_eq!(cover.garment_tags.as_ref().unwrap().words, ["jean"]);
+        assert_eq!(cover.garment_tags.as_ref().unwrap().words.as_deref(), Some(&["jean".to_string()][..]));
         assert!(c.path("a.vchar").ends_with("chars/a.vchar"));
     }
 
