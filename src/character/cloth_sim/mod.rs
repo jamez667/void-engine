@@ -13,7 +13,7 @@
 mod build;
 mod sim;
 
-pub use sim::{ClothSim, ClothSnapshot, Fabric};
+pub use sim::{ClothSim, ClothSnapshot, Fabric, SKIN_GAP};
 pub(crate) use build::Built;
 
 /// What a material is, for the cloth ([`crate::character::gpu::CharacterGpuOpts::cloth`]).
@@ -21,7 +21,9 @@ pub(crate) use build::Built;
 pub enum ClothRole {
     /// Cloth. The strength (0..1, DAZ's "Dynamics Strength") is how far
     /// its loose parts may stray from where they're skinned, as a share of
-    /// their distance through the cloth to the nearest pin.
+    /// their distance through the cloth to the nearest pin. Past 1 it eases
+    /// in sooner than a long skirt's (a short drape, hanging from just
+    /// under its pins), never past that distance itself.
     Sim(f32),
     /// Cloth that nothing holds: no pins, no tether to where it's skinned
     /// (a sheet dropped on something).

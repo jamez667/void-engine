@@ -108,9 +108,10 @@ gets none. A garment nobody painted falls back to the voxel layout below.
   its sides stuck out below her waist. A voxel garment is pinned all along
   its waist seam, on her skin or not (a waistband is sewn on): of the loops
   of open edges round its mesh (vertices split only for their texture
-  counted as one), the one highest on average (the other is its hem); and
-  of that loop only its top, within 1.5 cm of its highest in the 4 cm round
-  it, not on down the edges of a slit from it. Pinned by height instead
+  counted as one), the one highest on average (the other is its hem): every
+  vertex of that loop, by its edges alone (picked by height round it, the
+  row dropped out where a ruffle at her waist hung lower, and sank into
+  her there). Pinned by height instead
   (each spot's top), a skirt modelled flaring out from her hip was pinned
   down that flare too and stood out there.
   Pinned wherever a skirt touched her belly, a hand's breadth below her
@@ -178,12 +179,13 @@ Each substep:
    (`ClothSim::grab`: a hand, a mouse) and the cloth within 1.5 thicknesses
    of it at rest go where it's held, keeping their rest offsets. Pinned particles sit on
    their targets.
-3. **Finish** (`cs_finish`): friction where it rests on the floor or a box.
+3. **Her skin** (`cs_mesh`, when on): out of her skin (§Colliders).
+4. **Finish** (`cs_finish`): friction where it rests on the floor or a box.
    A particle that went non-finite is put back on its target.
 
 After a step's last substep:
 
-4. **Smooth** (`cs_smooth`, then `cs_smooth_disp`/`cs_smooth_ys` back
+5. **Smooth** (`cs_smooth`, then `cs_smooth_disp`/`cs_smooth_ys` back
    and forth, three passes in all): where each particle is shown: its offset
    from its target averaged with its neighbours' (stretch and bend edges,
    two rings round) each pass, so the garment takes the cloth's swing and folds but not
@@ -192,14 +194,16 @@ After a step's last substep:
    the skirt was shown holding its exported shape however the cloth hung.
    Pinned particles stay on their targets. The sim keeps the unsmoothed
    positions.
-5. **Show** (`cs_show`): `disp = shown − target`, `disp.w` 1 (0 for none,
+6. **Show** (`cs_show`): out of her skin again (§Colliders; smoothing eases
+   a free particle toward its target, which just under a pin, a belt, can be
+   inside her), then `disp = shown − target`, `disp.w` 1 (0 for none,
    as hair writes), and in `disp`'s second half its turn since rest: the
    shortest rotation (a quaternion) from the way the cloth faces at its
    targets to the way it faces as shown. The facing's sign follows the
    mesh's winding however the cloth folds: the build puts first each
    particle's two stretch edges that turn the way its triangles faced at
    rest, and the facing is every edge's turn summed that way.
-6. **Smooth the turns** (`cs_turn_ys`/`cs_turn_disp` back and forth, six
+7. **Smooth the turns** (`cs_turn_ys`/`cs_turn_disp` back and forth, six
    passes): each turn averaged with its neighbours' (two rings round, signs
    matched). A facing is the cloth's slope, rougher than its place: each
    particle's own turn lit a smoothly hanging skirt in blotches.
@@ -224,16 +228,30 @@ V; Cloth → Off).
 
 ## Colliders
 
-Cloth has its own body shapes, fitted to the skin of their bones at load the
-same way as hair's: pelvis and spine as ellipsoids, thighs and shins as
-capsules along the bone (fitted to that leg's skin only), each 2 cm wider all
-round than her skin (the pelvis 3.5 cm: with her legs thickened her hips
-showed under the waist): fitted close, her thighs showed through the skirt
-between its particles. Hair's list stays
-as it is (head to upper arms): legs would cost every hair step and hardly
-ever touch hair. The caller adds up to 16 capsules (hands), 8 boxes (the seat
-she's on) and the floor's height (`ClothSim::set_colliders`; with no floor
-given, her model's origin).
+Cloth keeps out of her skin itself (`ClothSim::set_body`, on by default):
+her own skin below the head, to her feet (`hair_sim::mesh_points` with
+legs; hair's stops at her hips), thinned to a point per 1.5 cm cell with the
+cell's mean normal. Her own skin is a skin material that isn't a garment's
+(`her_skin`: no `" | "` in its name before any `" under "`, so her skin
+masked under a garment is still hers): some bodysuits carry the skin flag,
+and counted as her, colliders fitted to a top stood a couple of cm off her.
+Once a frame `cs_mesh_clear`/`cs_mesh_skin` skin the points and hash them
+(3 cm cells, after the cloth's own hash in `grid`, so no binding more);
+each substep, after the solves, `cs_mesh` pushes every free particle out
+along the normal of the nearest point in the 27 cells round it, to the skin
+gap off (`SKIN_GAP`, 1.5 cm, or `ClothSim::set_skin_gap`). Where two surfaces nearly meet (between her thighs) the nearest point
+can be the wrong one.
+
+Body shapes, fitted to the skin of their bones at load the same way as
+hair's, are still built and can be switched on beside it or instead: pelvis
+and spine as ellipsoids, thighs and shins as capsules along the bone, each
+2 cm wider all round than her skin (the pelvis 3.5 cm), and each breast a
+ball fitted to her skin within 5 cm of its most forward point, plus a 4 mm
+ball at that point (her nipple), both padded 5 mm. Capsules and ellipsoids
+never fit her closely, which is why the skin is the default. Hair's list
+stays as it is (head to upper arms). The caller adds up to 16 capsules
+(hands), 8 boxes (the seat she's on) and the floor's height
+(`ClothSim::set_colliders`; with no floor given, her model's origin).
 
 ## Consequences
 

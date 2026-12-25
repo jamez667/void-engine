@@ -3,7 +3,10 @@
 // cs_solve a few times over (lengths, pins, colliders, itself; read one
 // buffer, write the other), then cs_finish (friction); after a step's last
 // substep, cs_smooth and cs_show (the offsets and turns the vertex shader
-// adds). cs_clear empties the self-collision grid first.
+// adds). cs_clear empties the self-collision grid first. With her skin as a
+// collider (ClothSim::set_body), cs_mesh_clear and cs_mesh_skin carry its
+// points to this frame and hash them once a frame, and cs_mesh pushes the
+// cloth out of the skin round it each substep.
 // Every pass is one thread a particle, across the GPU.
 
 struct Particle {
@@ -48,7 +51,13 @@ struct Sim {
     air: f32,
     // Held (a hand, a mouse): the particle +1 (0: none), and where, world.
     grab: u32,
+    // Her skin as a collider (cs_mesh) on.
+    mesh_on: u32,
+    // Her skin's hash cells (a power of two), after the cloth's in `grid`.
+    mhash: u32,
     grab_at: vec4<f32>,
+    // How far off her skin the cloth is kept (ClothSim::set_skin_gap).
+    skin_gap: f32,
 };
 
 // Capsules (two entries each: xyz one end and w its radius, xyz the other
@@ -74,8 +83,15 @@ struct Model { m: mat4x4<f32> };
 @group(0) @binding(9) var<storage, read> body: array<vec4<f32>>;
 @group(0) @binding(10) var<uniform> coll: Coll;
 // Self-collision: each hash cell's first particle (+1; 0 for none), then
-// each particle's next in its cell (+1).
+// each particle's next in its cell (+1); then the same for her skin's
+// points (`mesh_grid`).
 @group(0) @binding(11) var<storage, read_write> grid: array<atomic<u32>>;
+// Her skin below the head (as hair.wgsl's `mesh`): each point's bind
+// position and normal, bones and weights; and where it is this frame
+// (position, normal). A group of its own, as hair's.
+struct MeshPt { pos: vec4<f32>, nrm: vec4<f32>, joints: vec2<u32>, weights: u32, _p: u32 };
+@group(1) @binding(0) var<storage, read> mesh: array<MeshPt>;
+@group(1) @binding(1) var<storage, read_write> mesh_at: array<vec4<f32>>;
 
 const BEND: u32 = 0x80000000u;
 const WG: u32 = 64u;
@@ -93,6 +109,11 @@ const BOX_R: f32 = 0.012;
 // pushed apart: a flared skirt hanging gathers its hem in smoothly.
 const COMPRESS: f32 = 0.1;
 const GATHER: f32 = 0.4;
+// Her skin's hash cells are this wide (and skin further than this from a
+// particle doesn't touch it).
+const MESH_REACH: f32 = 0.03;
+// Skin points walked per hash cell at most.
+const MESH_CELL_MAX: u32 = 32u;
 // Particles walked per hash cell at most.
 const CELL_MAX: u32 = 32u;
 // Capsules at most (the rest of `coll` holds up to eight boxes).
@@ -478,7 +499,10 @@ fn cs_show(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= sim.count || !worn(i)) { return; }
     let t = state[i * 2u + 1u].xyz;
-    let x = t + ys[i].xyz;
+    var x = t + ys[i].xyz;
+    // Smoothing eases it toward its target, which near a pin (under a belt)
+    // can be inside her: shown out of her skin again.
+    if (sim.mesh_on != 0u && parts[i].rest.w > 0.0) { x = out_of_skin(x, sim.skin_gap); }
     disp[sim.base + i] = vec4<f32>(x - t, 1.0);
     disp[arrayLength(&disp) / 2u + sim.base + i] = turn(facing_at(i, t, true), facing(i, x));
 }
@@ -514,4 +538,77 @@ fn cs_turn_ys(@builtin(global_invocation_id) id: vec3<u32>) {
 fn cs_turn_disp(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i < sim.count && worn(i)) { disp[arrayLength(&disp) / 2u + sim.base + i] = smoothed_turn(i, 1u); }
+}
+
+fn mesh_cell(x: vec3<f32>) -> vec3<i32> {
+    return vec3<i32>(floor(x / (MESH_REACH * length(model.m[0].xyz))));
+}
+
+fn mesh_hash(c: vec3<i32>) -> u32 {
+    let h = (u32(c.x) * 73856093u) ^ (u32(c.y) * 19349663u) ^ (u32(c.z) * 83492791u);
+    return h & (sim.mhash - 1u);
+}
+
+// Where her skin's hash starts in `grid`: after the cloth's cells and links.
+fn mesh_grid() -> u32 { return sim.nhash + sim.count; }
+
+@compute @workgroup_size(64)
+fn cs_mesh_clear(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < sim.mhash) { atomicStore(&grid[mesh_grid() + id.x], 0u); }
+}
+
+// Carry her skin's points to this frame, and hash them.
+@compute @workgroup_size(64)
+fn cs_mesh_skin(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= arrayLength(&mesh)) { return; }
+    let p = mesh[i];
+    let w = unpack4x8unorm(p.weights);
+    let s = bones[p.joints.x & 0xffffu] * w.x + bones[p.joints.x >> 16u] * w.y
+          + bones[p.joints.y & 0xffffu] * w.z + bones[p.joints.y >> 16u] * w.w;
+    let m = model.m * s;
+    let at = (m * vec4<f32>(p.pos.xyz, 1.0)).xyz;
+    mesh_at[i * 2u] = vec4<f32>(at, 1.0);
+    mesh_at[i * 2u + 1u] = vec4<f32>(normalize((m * vec4<f32>(p.nrm.xyz, 0.0)).xyz), 0.0);
+    let g = mesh_grid();
+    let h = g + mesh_hash(mesh_cell(at));
+    atomicStore(&grid[g + sim.mhash + i], atomicExchange(&grid[h], i + 1u));
+}
+
+// After a substep's solves: each free particle out of her skin.
+@compute @workgroup_size(64)
+fn cs_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= sim.count || !worn(i) || parts[i].rest.w <= 0.0) { return; }
+    xs[i] = vec4<f32>(out_of_skin(xs[i].xyz, sim.skin_gap), 1.0);
+}
+
+// `x` out of her skin, along the normal of the skin point nearest it (of
+// those in the cells round it), to `gap` out.
+fn out_of_skin(x: vec3<f32>, gap: f32) -> vec3<f32> {
+    let sc = length(model.m[0].xyz);
+    let g = mesh_grid();
+    var best = MESH_REACH * MESH_REACH * sc * sc;
+    var found = false;
+    var bp = vec3<f32>(0.0);
+    var bn = vec3<f32>(0.0);
+    let c0 = mesh_cell(x);
+    for (var dz = -1; dz <= 1; dz++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                var k1 = atomicLoad(&grid[g + mesh_hash(c0 + vec3<i32>(dx, dy, dz))]);
+                for (var walked = 0u; k1 != 0u && walked < MESH_CELL_MAX; walked++) {
+                    let k = k1 - 1u;
+                    k1 = atomicLoad(&grid[g + sim.mhash + k]);
+                    let q = mesh_at[k * 2u].xyz;
+                    let d = x - q;
+                    let dd = dot(d, d);
+                    if (dd < best) { best = dd; found = true; bp = q; bn = mesh_at[k * 2u + 1u].xyz; }
+                }
+            }
+        }
+    }
+    if (!found) { return x; }
+    let h = dot(x - bp, bn);
+    return x + bn * max(gap * sc - h, 0.0);
 }

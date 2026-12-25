@@ -195,7 +195,8 @@ impl CharacterGpu {
         // Cloth is laid out first (up to half the particles) and the hair
         // takes what's left; in the index space, hair's come first (`swing`).
         let sims = device.limits().max_storage_buffers_per_shader_stage >= 10;
-        let cloth_plan = opts.cloth.filter(|_| sims).and_then(|role| cloth_sim::plan(c, role, MAX_PARTICLES / 2));
+        // Cloth's stage takes eleven: its nine, and her skin's two (cloth_sim::sim).
+        let cloth_plan = opts.cloth.filter(|_| device.limits().max_storage_buffers_per_shader_stage >= 11).and_then(|role| cloth_sim::plan(c, role, MAX_PARTICLES / 2));
         let nc = cloth_plan.as_ref().map_or(0, |b| b.count());
         let hair_plan = if opts.hair_sim && sims { hair_sim::plan(c, MAX_PARTICLES - nc as usize) } else { None };
         let nh = hair_plan.as_ref().map_or(0, |b| b.count());

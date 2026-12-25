@@ -181,7 +181,7 @@ pub(super) fn build(c: &VChar, budget: usize) -> Option<Built> {
     }
     // Every particle keeps a particle's width out of her skin, even one whose rest pose is in it
     // (a clump of hair's middle, on her curved back): allowed in, it just stays sunk there.
-    let mesh = mesh_points(c);
+    let mesh = mesh_points(c, false);
     let styles = styles.iter().map(|s| s.to_string()).collect();
     Some(Built { parts, levels, body, styles, bind, head, mesh })
 }

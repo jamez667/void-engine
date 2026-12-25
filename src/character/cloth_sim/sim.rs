@@ -9,6 +9,7 @@ use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use super::build::{Built, BEND};
+use crate::character::hair_sim::{BodyShape, MeshPt};
 
 /// Momentum kept per step, and how far each solve moves a stretch and a
 /// bend edge back toward its length.
@@ -53,6 +54,8 @@ const SMOOTH: u32 = 1;
 const TURN_SMOOTH: u32 = 3;
 /// Steps at most per frame (a slow frame runs several).
 const MAX_STEPS: u32 = 4;
+/// How far off her skin the cloth is kept, until [`ClothSim::set_skin_gap`].
+pub const SKIN_GAP: f32 = 0.015;
 /// Each substep's uniforms sit this far apart (a dynamic offset).
 const UNI_STRIDE: u64 = 256;
 /// How close two bits of cloth may come (self-collision), in voxels.
@@ -69,8 +72,9 @@ struct SimU {
     fresh: [u32; 2], damp: f32, stretch: f32,
     bend: f32, floor: f32, has_floor: u32, nhash: u32,
     frac: f32, grav: f32, grip: f32, thick: f32,
-    air: f32, grab: u32, _pad: [u32; 2],
+    air: f32, grab: u32, mesh_on: u32, mhash: u32,
     grab_at: [f32; 4],
+    skin_gap: f32, _pad: [u32; 3],
 }
 
 struct Colliders { caps: u32, boxes: u32, floor: Option<f32> }
@@ -93,6 +97,18 @@ pub struct ClothSim {
     count: u32,
     base: u32,
     nbody: u32,
+    /// Her body's shapes it keeps out of (bind space, carried by their bones).
+    body_shapes: Vec<BodyShape>,
+    /// Her skin as a collider: its points, their bind group, and its passes.
+    mesh: Vec<MeshPt>,
+    gm: wgpu::BindGroup,
+    mesh_clear: wgpu::ComputePipeline,
+    mesh_skin: wgpu::ComputePipeline,
+    mhash: u32,
+    mesh_push: wgpu::ComputePipeline,
+    /// [`ClothSim::set_body`]: the body shapes, her skin, and how far off her skin.
+    use_body: Mutex<(bool, bool)>,
+    skin_gap: Mutex<f32>,
     /// Self-collision's hash table: its cells, and how close cloth may come (bind space).
     nhash: u32,
     thick: f32,
@@ -160,7 +176,10 @@ impl ClothSim {
         let coll = buf("cloth colliders", &[0u8; 64 * 16], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         // Each hash cell's first particle, then each particle's next in its cell.
         let nhash = (np as u32 * 2).next_power_of_two();
-        let grid = buf("cloth grid", &vec![0u8; (nhash as usize + np) * 4], st);
+        // Then the same for her skin's points (a hash of their own, `cs_mesh_skin`).
+        let nmesh = b.mesh.len().max(1);
+        let mhash = (nmesh as u32 * 2).next_power_of_two();
+        let grid = buf("cloth grid", &vec![0u8; (nhash as usize + np + mhash as usize + nmesh) * 4], st);
 
         let e = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let sb = |read_only| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
@@ -181,15 +200,22 @@ impl ClothSim {
             ],
         });
         let (ga, gb) = (group(&xa, &xb), group(&xb, &xa));
+        // Her skin's points, and where they are this frame (two each: position, normal).
+        let mut mesh = b.mesh.clone();
+        if mesh.is_empty() { mesh.push(bytemuck::Zeroable::zeroed()); }
+        let mesh_buf = buf("cloth mesh", bytemuck::cast_slice(&mesh), st);
+        let mesh_at = buf("cloth mesh at", &vec![0u8; mesh_buf.size() as usize], st);
+        let lm = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("cloth mesh"), entries: &[e(0, sb(true)), e(1, sb(false))] });
+        let gm = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cloth mesh"), layout: &lm, entries: &[res(0, &mesh_buf), res(1, &mesh_at)] });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("cloth sim"), source: wgpu::ShaderSource::Wgsl(include_str!("../cloth.wgsl").into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cloth sim"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cloth sim"), bind_group_layouts: &[&layout, &lm], push_constant_ranges: &[] });
         let pipe = |entry_point: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cloth sim"), layout: Some(&pl), module: &shader, entry_point, compilation_options: Default::default(), cache: None,
         });
         let edges_of = b.parts.iter().map(|p| b.edges[p.e0 as usize..(p.e0 + p.en) as usize].iter()
             .filter(|e| e[0] & BEND == 0).map(|e| (e[0], f32::from_bits(e[1]))).collect()).collect();
         ClothSim {
-            count: np as u32, base, nbody, nhash, thick: b.voxel * THICK, uni, coll, colliders: Mutex::new(Colliders { caps: 0, boxes: 0, floor: None }), grab: Mutex::new(None), fabric: Mutex::new(Fabric::default()),
+            count: np as u32, base, nbody, body_shapes: b.body[..nbody as usize].to_vec(), mesh: b.mesh, gm, mesh_clear: pipe("cs_mesh_clear"), mesh_skin: pipe("cs_mesh_skin"), mesh_push: pipe("cs_mesh"), mhash, use_body: Mutex::new((false, true)), skin_gap: Mutex::new(SKIN_GAP), nhash, thick: b.voxel * THICK, uni, coll, colliders: Mutex::new(Colliders { caps: 0, boxes: 0, floor: None }), grab: Mutex::new(None), fabric: Mutex::new(Fabric::default()),
             ga, gb, clear: pipe("cs_clear"), target: pipe("cs_target"), solve: pipe("cs_solve"), finish: pipe("cs_finish"), smooth: ["cs_smooth", "cs_smooth_disp", "cs_smooth_ys"].map(pipe), show: pipe("cs_show"), turns: ["cs_turn_ys", "cs_turn_disp"].map(pipe), rest: pipe("cs_rest"), off: Mutex::new(false),
             garments: b.garments.iter().map(|(_, m)| m.clone()).collect(), worn: Mutex::new(None),
             last: Mutex::new(None), owed: Mutex::new(0.0),
@@ -205,6 +231,33 @@ impl ClothSim {
     pub fn materials(&self) -> impl Iterator<Item = u32> + '_ { self.garments.iter().flatten().copied() }
 
     /// Start the cloth at rest again on the next step (as on its first).
+    /// Her body's shapes the cloth keeps out of, to show them: each in its
+    /// bone's bind space (world: model * skin matrix * [axes | c]).
+    pub fn body(&self) -> &[BodyShape] { &self.body_shapes }
+
+    /// Her skin as a collider, where it is: each point world space, given her
+    /// model matrix and skin matrices (as [`ClothSim::body`]'s), to show it.
+    pub fn skin_points(&self, model: glam::Mat4, skin: &[glam::Mat4]) -> Vec<Vec3> {
+        self.mesh.iter().map(|p| {
+            let m = p.bones().iter().fold(glam::Mat4::ZERO, |m, &(j, w)| m + skin.get(j).copied().unwrap_or(glam::Mat4::IDENTITY) * w);
+            (model * m).transform_point3(p.at().0)
+        }).collect()
+    }
+
+    /// What of her the cloth keeps out of, from the next step on: her body's
+    /// shapes ([`ClothSim::body`]), her skin itself (below the head, as
+    /// points 1.5 cm apart), or both. Her skin only until set: the shapes,
+    /// capsules and ellipsoids, never fit her closely.
+    pub fn set_body(&self, shapes: bool, skin: bool) {
+        *self.use_body.lock().unwrap() = (shapes, skin);
+    }
+
+    /// How far off her skin the cloth is kept (metres, bind space), from the
+    /// next step on; [`SKIN_GAP`] until set.
+    pub fn set_skin_gap(&self, gap: f32) {
+        *self.skin_gap.lock().unwrap() = gap.max(0.0);
+    }
+
     pub fn restart(&self) {
         *self.last.lock().unwrap() = None;
     }
@@ -256,6 +309,7 @@ impl ClothSim {
             queue.write_buffer(&self.uni, 0, bytemuck::bytes_of(&u));
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cloth off"), timestamp_writes: None });
             pass.set_bind_group(0, &self.ga, &[0]);
+            pass.set_bind_group(1, &self.gm, &[]);
             pass.set_pipeline(&self.rest);
             pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
             return;
@@ -288,18 +342,22 @@ impl ClothSim {
         let c = self.colliders.lock().unwrap();
         let held = *self.grab.lock().unwrap();
         let f = *self.fabric.lock().unwrap();
+        let (shapes, skin) = *self.use_body.lock().unwrap();
+        let skin_gap = *self.skin_gap.lock().unwrap();
+        let skin = skin && !self.mesh.is_empty();
         let per_sub = |k: f32| k.powf(1.0 / SUB as f32);
         let subs = steps * SUB;
         let mut data = vec![0u8; (subs as u64 * UNI_STRIDE) as usize];
         for k in 0..subs {
             let first = k == 0;
             let u = SimU {
-                count: self.count, base: self.base, reset: (reset && first) as u32, nbody: self.nbody, ncaps: c.caps, nboxes: c.boxes,
+                count: self.count, base: self.base, reset: (reset && first) as u32, nbody: if shapes { self.nbody } else { 0 }, ncaps: c.caps, nboxes: c.boxes,
                 worn, fresh: if first { fresh } else { [0; 2] }, damp: per_sub(f.damp), stretch: f.stretch, bend: 1.0 - (1.0 - f.bend).powf(1.0 / (SUB * ITERS) as f32),
                 floor: c.floor.unwrap_or(0.0), has_floor: c.floor.is_some() as u32, nhash: self.nhash,
                 frac: 1.0 / (subs - k) as f32, grav: 1.0 / (SUB * SUB) as f32, grip: per_sub(f.grip), thick: self.thick,
-                air: per_sub(f.air), grab: held.map_or(0, |(i, _)| i + 1), _pad: [0; 2],
+                air: per_sub(f.air), grab: held.map_or(0, |(i, _)| i + 1), mesh_on: skin as u32, mhash: self.mhash,
                 grab_at: held.map_or([0.0; 4], |(_, at)| [at.x, at.y, at.z, 0.0]),
+                skin_gap, _pad: [0; 3],
             };
             let at = (k as u64 * UNI_STRIDE) as usize;
             data[at..at + std::mem::size_of::<SimU>()].copy_from_slice(bytemuck::bytes_of(&u));
@@ -308,6 +366,14 @@ impl ClothSim {
         queue.write_buffer(&self.uni, 0, &data);
         let groups = self.count.div_ceil(64);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cloth sim"), timestamp_writes: None });
+        pass.set_bind_group(1, &self.gm, &[]);
+        if skin {
+            pass.set_bind_group(0, &self.ga, &[0]);
+            pass.set_pipeline(&self.mesh_clear);
+            pass.dispatch_workgroups(self.mhash.div_ceil(64), 1, 1);
+            pass.set_pipeline(&self.mesh_skin);
+            pass.dispatch_workgroups((self.mesh.len() as u32).div_ceil(64), 1, 1);
+        }
         for k in 0..subs {
             let off = [(k as u64 * UNI_STRIDE) as u32];
             pass.set_bind_group(0, &self.ga, &off);
@@ -321,6 +387,10 @@ impl ClothSim {
                 pass.dispatch_workgroups(groups, 1, 1);
             }
             pass.set_bind_group(0, &self.ga, &off);
+            if skin {
+                pass.set_pipeline(&self.mesh_push);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
             pass.set_pipeline(&self.finish);
             pass.dispatch_workgroups(groups, 1, 1);
         }
@@ -367,7 +437,7 @@ mod tests {
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let adapter = pollster::block_on(wgpu::Instance::default().request_adapter(&wgpu::RequestAdapterOptions::default()))?;
         let limits = CharacterGpu::required_limits(&adapter);
-        if limits.max_storage_buffers_per_shader_stage < 10 { return None; }
+        if limits.max_storage_buffers_per_shader_stage < 11 { return None; }
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("cloth test"), required_features: wgpu::Features::empty(), required_limits: limits, memory_hints: Default::default() }, None)).ok()
     }
 

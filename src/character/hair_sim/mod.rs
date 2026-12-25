@@ -23,8 +23,8 @@ mod build;
 mod colliders;
 mod sim;
 
-pub use colliders::{body_shapes, BodyShape};
-pub(crate) use colliders::{shapes_for, Kind};
+pub use colliders::{body_shapes, mesh_points, BodyShape, MeshPt};
+pub(crate) use colliders::{her_skin, shapes_for, Kind};
 pub use sim::{HairSim, HairSnapshot};
 pub(crate) use build::Built;
 

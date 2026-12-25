@@ -2,9 +2,9 @@
 //! around the head, neck, torso and upper arms ([`body_shapes`]), plus her
 //! skin itself, below the head, as a point cloud ([`mesh_points`]).
 
-use glam::{Mat3, Vec3};
+use glam::{DMat4, DVec3, DVec4, Mat3, Vec3};
 
-use crate::character::format::{MAT_SKIN, VChar};
+use crate::character::format::{Material, MAT_SKIN, VChar};
 
 use super::cell;
 
@@ -15,6 +15,16 @@ const PART_R: f32 = 0.01;
 const SHOULDER: f32 = 0.09;
 /// Her skin as a collider is thinned to a point per cell this size, metres.
 const MESH_CELL: f32 = 0.015;
+
+/// Her own skin: a skin material that isn't a garment's (tagged
+/// "Outfit X | Piece | ..."). Some outfits' bodysuits carry the skin flag
+/// too; counted as her, a breast's shape fitted to a top over it stood
+/// a couple of cm off her.
+/// Her skin hidden under a garment ("<skin> under <garment>,...": `masks`) is still hers.
+pub(crate) fn her_skin(m: &Material) -> bool {
+    let own = m.name.split(crate::character::masks::UNDER).next().unwrap_or_default();
+    m.flags & MAT_SKIN != 0 && !own.contains(" | ")
+}
 
 /// How a [`BODY`] collider is shaped.
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +43,11 @@ pub(crate) enum Kind {
     /// the neck's foot, between the shoulder joints: the upper chest and
     /// back, whatever bone carries that skin.
     Band,
+    /// A ball fitted to the round of a breast: the bone's skin near its
+    /// most forward point (fitted round all a pectoral bone's skin, it ran
+    /// half across her chest), and a small one at that point, her nipple.
+    /// Both on her skin: the caller pads them.
+    Breast,
     /// No shape: only stops the bone above from taking this one's skin (a
     /// list that ends at the waist).
     Stop,
@@ -111,6 +126,34 @@ fn fit(pts: &[Vec3], kind: Kind, tall: f32) -> Option<(Vec3, Mat3, f32)> {
     Some((c, Mat3::from_cols(ax * r, side * r, ax.cross(side) * r), half))
 }
 
+/// Skin this close to a nipple is its breast's round (a [`Kind::Breast`]).
+const MOUND: f32 = 0.05;
+/// A nipple's ball: its radius, its front on her nipple's tip (the cloth's
+/// pad stands it off).
+const NIPPLE_R: f32 = 0.004;
+
+/// A [`Kind::Breast`]: the ball that best fits (least squares) the skin
+/// within [`MOUND`] of its most forward point (her front is +z).
+fn breast(pts: &[Vec3]) -> Option<(Vec3, Mat3, f32)> {
+    let tip = *pts.iter().max_by(|a, b| a.z.total_cmp(&b.z))?;
+    let near: Vec<DVec3> = pts.iter().filter(|p| p.distance(tip) < MOUND).map(|p| p.as_dvec3()).collect();
+    if near.len() < 20 { return None; }
+    // |p|^2 = 2 c.p + k, for c and k: the normal equations.
+    let (mut a, mut b) = (DMat4::ZERO, DVec4::ZERO);
+    for p in &near {
+        let row = DVec4::new(2.0 * p.x, 2.0 * p.y, 2.0 * p.z, 1.0);
+        a += DMat4::from_cols(row * row.x, row * row.y, row * row.z, row * row.w);
+        b += row * p.length_squared();
+    }
+    if a.determinant().abs() < 1e-18 { return None; }
+    let s = a.inverse() * b;
+    let c = s.truncate();
+    let r = (s.w + c.length_squared()).max(0.0).sqrt();
+    // A flat patch fits a huge ball (and a bad fit lands far from the tip).
+    if !(0.02..0.15).contains(&r) || (c.distance(tip.as_dvec3()) - r).abs() > 0.01 { return None; }
+    Some((c.as_vec3(), Mat3::from_diagonal(Vec3::splat(r as f32)), 0.0))
+}
+
 /// A [`Kind::Ridge`] from `a` (the neck's foot) to `b` (a shoulder joint):
 /// along the middle stretch of the line, how far up, forward and back her
 /// skin first lies from it, and the middle of those along it.
@@ -162,7 +205,7 @@ pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape
     }).collect();
     let mut skin = vec![false; c.positions.len()];
     for s in &c.submeshes {
-        if c.materials[s.material as usize].flags & MAT_SKIN != 0 {
+        if her_skin(&c.materials[s.material as usize]) {
             for &v in &c.indices[s.first as usize..(s.first + s.count) as usize] { skin[v as usize] = true; }
         }
     }
@@ -187,9 +230,15 @@ pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape
             let wide = joint("upper_arm.bend.L")?.x.abs().min(joint("upper_arm.bend.R")?.x.abs());
             let band: Vec<Vec3> = all.iter().copied().filter(|q| q.y > lo.y && q.y < top.y && (q.x - top.x).abs() < wide).collect();
             fit(&band, Kind::Band, tall)
-        } else { fit(p, kind, tall) };
+        } else if kind == Kind::Breast { breast(p) } else { fit(p, kind, tall) };
         shape.zip(*bone).map(|((c, axes, half), bone)| BodyShape { c, axes, half, bone: bone as u32 })
     }).collect();
+    // Each nipple: a ball just behind the most forward point of its breast.
+    for (k, (_, kind, _)) in list.iter().enumerate() {
+        let Some(bone) = groups[k].filter(|_| *kind == Kind::Breast) else { continue };
+        let Some(tip) = pts[k].iter().copied().max_by(|a, b| a.z.total_cmp(&b.z)) else { continue };
+        shapes.push(BodyShape { c: tip - Vec3::Z * NIPPLE_R, axes: Mat3::from_diagonal(Vec3::splat(NIPPLE_R)), half: 0.0, bone: bone as u32 });
+    }
     // The round of each shoulder, which the long upper-arm shape's tapered
     // end misses: a ball through the arm's skin near the shoulder joint.
     for (k, (name, _, _)) in list.iter().enumerate() {
@@ -210,14 +259,26 @@ pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape
 /// bones carrying it (u16 pairs) and how much (unorm8x4).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct MeshPt { pub(super) pos: [f32; 4], pub(super) nrm: [f32; 4], pub(super) joints: [u32; 2], pub(super) weights: u32, _pad: u32 }
+pub struct MeshPt { pub pos: [f32; 4], pub nrm: [f32; 4], pub joints: [u32; 2], pub weights: u32, _pad: u32 }
+
+impl MeshPt {
+    /// Bind position and outward normal.
+    pub fn at(&self) -> (Vec3, Vec3) { (Vec3::new(self.pos[0], self.pos[1], self.pos[2]), Vec3::new(self.nrm[0], self.nrm[1], self.nrm[2])) }
+
+    /// The four bones carrying it and how much (summing to 1).
+    pub fn bones(&self) -> [(usize, f32); 4] {
+        let w = self.weights.to_le_bytes();
+        let j = [self.joints[0] & 0xffff, self.joints[0] >> 16, self.joints[1] & 0xffff, self.joints[1] >> 16];
+        std::array::from_fn(|k| (j[k] as usize, w[k] as f32 / 255.0))
+    }
+}
 
 /// Her skin below the head, arms and hands included, down to the top of
-/// her hips (the longest hair reaches her waist), as a point per
-/// [`MESH_CELL`]: the vertex nearest each cell's middle, with the cell's
-/// mean normal. The head keeps its own shape (its scalp hair grows from
-/// under it).
-pub(super) fn mesh_points(c: &VChar) -> Vec<MeshPt> {
+/// her hips (the longest hair reaches her waist), or with `legs` all of it
+/// to her feet (cloth), as a point per [`MESH_CELL`]: the vertex nearest
+/// each cell's middle, with the cell's mean normal. The head keeps its own
+/// shape (its scalp hair grows from under it).
+pub fn mesh_points(c: &VChar, legs: bool) -> Vec<MeshPt> {
     let named = |n: &str| c.bones.iter().position(|b| b.name == n);
     let under = |mut b: usize, top: usize| loop {
         if b == top { break true; }
@@ -231,7 +292,7 @@ pub(super) fn mesh_points(c: &VChar) -> Vec<MeshPt> {
     let mut nrm = vec![Vec3::ZERO; c.positions.len()];
     let mut keep = vec![false; c.positions.len()];
     for s in &c.submeshes {
-        if c.materials[s.material as usize].flags & MAT_SKIN == 0 { continue; }
+        if !her_skin(&c.materials[s.material as usize]) { continue; }
         let idx = &c.indices[s.first as usize..(s.first + s.count) as usize];
         for t in idx.chunks(3) {
             let (a, b, d) = (t[0] as usize, t[1] as usize, t[2] as usize);
@@ -244,7 +305,7 @@ pub(super) fn mesh_points(c: &VChar) -> Vec<MeshPt> {
         if !keep[v] { continue; }
         let j = *pv.joints.iter().zip(pv.weights).max_by_key(|(_, w)| *w).unwrap().0 as usize;
         if j >= c.bones.len() || under(j, head) { continue; }
-        if !(under(j, spine) || Some(j) == hip) { continue; }
+        if !(legs || under(j, spine) || Some(j) == hip) { continue; }
         cells.entry(cell(pos(v), MESH_CELL)).or_default().push(v);
     }
     let mut out: Vec<MeshPt> = cells.values().filter_map(|vs| {
@@ -263,3 +324,4 @@ pub(super) fn mesh_points(c: &VChar) -> Vec<MeshPt> {
     out.sort_by(|a, b| a.pos[1].total_cmp(&b.pos[1]));
     out
 }
+

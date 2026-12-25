@@ -8,8 +8,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use glam::{Mat3, Vec3};
 
-use crate::character::format::{MAT_SKIN, VChar};
-use crate::character::hair_sim::{around, cell, shapes_for, BodyShape, Cell, Kind, VOXEL};
+use crate::character::format::VChar;
+use crate::character::hair_sim::{around, cell, her_skin, mesh_points, shapes_for, MeshPt, BodyShape, Cell, Kind, VOXEL};
 use crate::character::swing::bind_four;
 
 use super::ClothRole;
@@ -35,12 +35,16 @@ const BODY_PAD: f32 = 0.02;
 /// The hips' pad instead: with her legs thickened her hips just under the
 /// waist showed through the skirt there.
 const HIP_PAD: f32 = 0.035;
+/// The breasts' pad: an ellipsoid round each already stands off its skin.
+const BREAST_PAD: f32 = 0.005;
 /// An edge's flag in [`Built::edges`]: bend (soft), not stretch.
 pub(super) const BEND: u32 = 1 << 31;
-/// The shapes cloth keeps out of (see the hair's `BODY`): her hips, waist
-/// and legs; the list stops at her chest, which cloth that hangs never meets.
-const CLOTH_BODY: [(&str, Kind, f32); 7] = [
+/// The shapes cloth keeps out of (see the hair's `BODY`): her hips, waist,
+/// legs and breasts (a top's sheet that hangs from them fell through her
+/// without); the rest of her chest a skirt never meets.
+const CLOTH_BODY: [(&str, Kind, f32); 9] = [
     ("pelvis", Kind::Round, 1.0), ("spine", Kind::Round, 1.0), ("spine-1", Kind::Stop, 1.0),
+    ("pectoral.L", Kind::Breast, 1.0), ("pectoral.R", Kind::Breast, 1.0),
     ("thigh.bend.L", Kind::Along, 1.0), ("thigh.bend.R", Kind::Along, 1.0),
     ("shin.bend.L", Kind::Along, 1.0), ("shin.bend.R", Kind::Along, 1.0),
 ];
@@ -73,6 +77,8 @@ pub(crate) struct Built {
     /// Three u32 per vertex up to the last cloth vertex (see [`crate::character::swing`]).
     pub(super) bind: Vec<u32>,
     pub(super) body: Vec<BodyShape>,
+    /// Her skin below the head as points, for [`super::ClothSim::set_body`]'s mesh collider.
+    pub(super) mesh: Vec<MeshPt>,
     /// Each garment's name ("Outfit X | Piece") and its `Sim` materials.
     pub(super) garments: Vec<(String, Vec<u32>)>,
     /// The voxel the particles were laid out on, bind space (grown from
@@ -91,6 +97,28 @@ fn outfit(name: &str) -> &str { name.split(" | ").next().unwrap_or(name) }
 /// Each vertex on its garment's waist seam: the highest (on average) loop of
 /// open edges round the garment's triangles, vertices where they coincide
 /// (split for their texture) counted as one.
+/// Each particle's distance through the cloth (along `adj`) to its nearest
+/// of `from` (infinite: none reaches it), and which one (micrometre steps).
+fn through(from: &[bool], adj: &[HashSet<u32>], at: &[Vec3]) -> (Vec<f32>, Vec<u32>) {
+    let mut dist = vec![f32::INFINITY; from.len()];
+    let mut pin = vec![u32::MAX; from.len()];
+    let mut heap = BinaryHeap::new();
+    for i in 0..from.len() { if from[i] { dist[i] = 0.0; pin[i] = i as u32; heap.push(Reverse((0u32, i as u32))); } }
+    while let Some(Reverse((d, i))) = heap.pop() {
+        let d = d as f32 * 1e-6;
+        if d > dist[i as usize] { continue; }
+        for &j in &adj[i as usize] {
+            let l = d + at[i as usize].distance(at[j as usize]);
+            if l < dist[j as usize] {
+                dist[j as usize] = l;
+                pin[j as usize] = pin[i as usize];
+                heap.push(Reverse(((l * 1e6) as u32, j)));
+            }
+        }
+    }
+    (dist, pin)
+}
+
 fn waist_seam(tris: &[[u32; 3]], pos: &dyn Fn(usize) -> Vec3, gv: &[u32], garments: usize) -> Vec<bool> {
     let mut ids: HashMap<[i32; 3], u32> = HashMap::new();
     let mut one = vec![u32::MAX; gv.len()];
@@ -130,24 +158,14 @@ fn waist_seam(tris: &[[u32; 3]], pos: &dyn Fn(usize) -> Vec3, gv: &[u32], garmen
         let y = sum / k as f32;
         if best[g].is_none_or(|(by, _)| y > by) { best[g] = Some((y, r)); }
     }
-    let on: Vec<bool> = one.iter().map(|&o| o != u32::MAX && {
+    // Every vertex of that loop: its top row, by its edges alone (picked by
+    // height round it, the row dropped out where a ruffle at her waist hung
+    // lower, and there it sank into her).
+    one.iter().map(|&o| o != u32::MAX && {
         let r = find(&mut root, o);
         best.get(garment_of[o as usize] as usize).copied().flatten().is_some_and(|(_, b)| b == r) && loops.contains_key(&r)
-    }).collect();
-    // Only its top: the loop runs on down the edges of any slit from it (a
-    // pleat's), and pinned there, the cloth either side fell from them (holes).
-    let seam: Vec<Vec3> = (0..gv.len()).filter(|&v| on[v]).map(pos).collect();
-    (0..gv.len()).map(|v| on[v] && {
-        let p = pos(v);
-        let top = seam.iter().filter(|q| (*q - p).with_y(0.0).length() < SEAM_ROUND).fold(p.y, |a, q| a.max(q.y));
-        p.y > top - SEAM_DROP
     }).collect()
 }
-
-/// How far round (horizontally) a waist seam's top is taken, and how far
-/// under it the seam may run and still be its top.
-const SEAM_ROUND: f32 = 0.04;
-const SEAM_DROP: f32 = 0.015;
 
 pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Option<Built> {
     let n = c.positions.len();
@@ -163,7 +181,7 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
     for s in &c.submeshes {
         let m = &c.materials[s.material as usize];
         let idx = &c.indices[s.first as usize..(s.first + s.count) as usize];
-        if m.flags & MAT_SKIN != 0 { for &v in idx { skin[v as usize] = true; } }
+        if her_skin(m) { for &v in idx { skin[v as usize] = true; } }
         let r = role(&m.name);
         match r {
             ClothRole::Sim(_) | ClothRole::Loose => {
@@ -172,7 +190,7 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
                 let gi = match garments.iter().position(|(x, _)| x == g) { Some(i) => i, None => { garments.push((g.to_string(), Vec::new())); loose.push(false); garments.len() - 1 } };
                 loose[gi] |= r == ClothRole::Loose;
                 garments[gi].1.push(s.material);
-                for &v in idx { gv[v as usize] = gi as u32; strength[v as usize] = k.clamp(0.0, 1.0); }
+                for &v in idx { gv[v as usize] = gi as u32; strength[v as usize] = k.max(0.0); }
                 tris.extend(idx.as_chunks::<3>().0.iter().copied());
             }
             ClothRole::Follow => follows.extend(idx.iter().map(|&v| (v as usize, outfit(&m.name)))),
@@ -195,7 +213,7 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
         }
     }
     let mut voxel = lay.voxels(&gv, &strength, &painted, &pos, budget)?;
-    let Layout { part_of, at, strength: pstr, garment: pgar, seam, mesh } = lay;
+    let Layout { part_of, at, strength: pstr, garment: pgar, seam, mesh, full } = lay;
     let np = at.len();
     let of = |v: usize| part_of[v] as usize;
     let tris: Vec<[u32; 3]> = tris.into_iter().filter(|t| t.iter().all(|&v| part_of[v as usize] != u32::MAX)).collect();
@@ -246,7 +264,10 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
         grid.entry(cell(pos(v), PIN_DIST)).or_default().push(v as u32);
     }
     let on_skin = |p: Vec3| around(cell(p, PIN_DIST), 1).any(|k| grid.get(&k).into_iter().flatten().any(|&v| pos(v as usize).distance(p) < PIN_DIST));
-    // A painted garment's pins are its seam: its paint says where it's free.
+    // A painted garment's pins are its seam, and where it's only partly
+    // painted, its skin: painted all the way, it hangs free even where it
+    // lies on her (pinned there, a chainmail sheet under her breasts stayed
+    // stuck to her belly).
     // A voxel garment all along its top edge, on her skin or not (a
     // waistband is sewn on): pinned wherever a skirt touched her (her belly,
     // a hand's breadth below her waist), it stood stiff down to there and
@@ -257,27 +278,12 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
     // (each spot's top), a skirt modelled flaring out from her hip was
     // pinned down that flare too, and stood out there.
     let waist = waist_seam(&tris, &pos, &gv, garments.len());
-    let mut pinned: Vec<bool> = (0..np).map(|i| !loose[pgar[i] as usize] && (seam[i] || pstr[i] < 1e-3 || mesh[i] && on_skin(at[i]))).collect();
+    let mut pinned: Vec<bool> = (0..np).map(|i| !loose[pgar[i] as usize] && (seam[i] || pstr[i] < 1e-3 || mesh[i] && !full[i] && on_skin(at[i]))).collect();
     for v in 0..n { if waist[v] && part_of[v] != u32::MAX && !mesh[of(v)] && !loose[pgar[of(v)] as usize] { pinned[of(v)] = true; } }
 
-    // Each particle's distance through the cloth to its nearest pin
-    // (micrometre steps); a piece no pin reaches is pinned itself.
-    let mut dist = vec![f32::INFINITY; np];
-    let mut pin = vec![u32::MAX; np];
-    let mut heap = BinaryHeap::new();
-    for i in 0..np { if pinned[i] { dist[i] = 0.0; pin[i] = i as u32; heap.push(Reverse((0u32, i as u32))); } }
-    while let Some(Reverse((d, i))) = heap.pop() {
-        let d = d as f32 * 1e-6;
-        if d > dist[i as usize] { continue; }
-        for &j in &adj[i as usize] {
-            let l = d + at[i as usize].distance(at[j as usize]);
-            if l < dist[j as usize] {
-                dist[j as usize] = l;
-                pin[j as usize] = pin[i as usize];
-                heap.push(Reverse(((l * 1e6) as u32, j)));
-            }
-        }
-    }
+    // Each particle's distance through the cloth to its nearest pin; a piece
+    // no pin reaches is pinned itself.
+    let (mut dist, mut pin) = through(&pinned, &adj, &at);
     for i in 0..np {
         // Loose: tethered to nothing (as far as a float goes).
         if loose[pgar[i] as usize] { dist[i] = 1e9; pin[i] = i as u32; }
@@ -320,7 +326,7 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
         let p = at[i];
         Particle {
             rest: [p.x, p.y, p.z, dist[i]], joints: skinned[i].0, weights: skinned[i].1, pin: pin[i],
-            reach: reach(dist[i]) * pstr[i], garment: pgar[i], e0, en: edges.len() as u32 - e0,
+            reach: (reach(dist[i]) * pstr[i]).min(dist[i]), garment: pgar[i], e0, en: edges.len() as u32 - e0,
         }
     }).collect();
     // Painted cloth is as thick (self-collision) as its vertices are apart.
@@ -371,11 +377,11 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
     }
     let mut body = shapes_for(c, &CLOTH_BODY);
     for s in &mut body {
-        let pad = if c.bones[s.bone as usize].name == "pelvis" { HIP_PAD } else { BODY_PAD };
+        let pad = match c.bones[s.bone as usize].name.as_str() { "pelvis" => HIP_PAD, n if n.starts_with("pectoral") => BREAST_PAD, _ => BODY_PAD };
         let grow = |a: Vec3| a * (a.length() + pad) / a.length().max(1e-6);
         s.axes = Mat3::from_cols(grow(s.axes.x_axis), grow(s.axes.y_axis), grow(s.axes.z_axis));
     }
-    Some(Built { parts, edges, bind, body, garments, voxel })
+    Some(Built { parts, edges, bind, body, mesh: mesh_points(c, true), garments, voxel })
 }
 
 /// A vertex at `p`'s bind words from the triangle of `ring`'s particles it
@@ -431,7 +437,8 @@ fn bind_bary(p: Vec3, ring: &[u32], at: &[Vec3], adj: &[HashSet<u32>]) -> Option
 
 /// Where a build's particles are: each vertex's particle (`u32::MAX` for
 /// none) and, per particle, its rest place, strength, garment, whether it's
-/// a painted garment's seam (pinned), and whether it's painted cloth's.
+/// a painted garment's seam (pinned), whether it's painted cloth's, and
+/// whether painted all the way (free even where it lies on her).
 #[derive(Default)]
 struct Layout {
     part_of: Vec<u32>,
@@ -440,6 +447,7 @@ struct Layout {
     garment: Vec<u32>,
     seam: Vec<bool>,
     mesh: Vec<bool>,
+    full: Vec<bool>,
 }
 
 impl Layout {
@@ -449,6 +457,7 @@ impl Layout {
         self.garment.push(garment);
         self.seam.push(seam);
         self.mesh.push(mesh);
+        self.full.push(false);
         self.at.len() as u32 - 1
     }
 
@@ -468,6 +477,7 @@ impl Layout {
             let i = *at.entry((gv[v], q)).or_insert_with(|| self.push(pos(v), 0.0, gv[v], true, true)) as usize;
             self.part_of[v] = i as u32;
             if paint(v) > 0 { self.seam[i] = false; }
+            if paint(v) == 255 { self.full[i] = true; }
             self.strength[i] = self.strength[i].max(strength[v] * paint(v) as f32 / 255.0);
         }
     }
@@ -503,7 +513,7 @@ impl Layout {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::character::format::{Bone, Material, PackedVertex, Submesh};
+    use crate::character::format::{Bone, Material, PackedVertex, Submesh, MAT_SKIN};
 
     /// A tube skirt round a body cylinder: `rings` rings of `around` vertices
     /// 2 cm apart from the waist (y 1.0) down, 0.16 m across, then the skin
@@ -623,3 +633,5 @@ pub(super) mod tests {
         assert!(small <= full / 2 && small > 0, "{full} -> {small}");
     }
 }
+
+
