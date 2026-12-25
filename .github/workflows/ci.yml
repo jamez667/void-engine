@@ -1,0 +1,247 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Warnings are failures in CI but not in a local `cargo build`, so a work
+  # in progress stays comfortable while `main` stays clean.
+  RUSTFLAGS: -D warnings
+  # Pinned, not `stable`. A floating toolchain drifts ahead of the
+  # development machine and fails on lints that don't exist locally, firing
+  # on code nobody touched. Bump this deliberately, matching `rustc
+  # --version` on the dev machine.
+  RUST_TOOLCHAIN: "1.99.1"
+
+jobs:
+  # One job per feature axis, run in parallel. Each axis compiles something
+  # no other does: `net` gates the netcode module; headless
+  # (`--no-default-features`) is what servers build; `persist` turns on
+  # serde derives, the registry and snapshot/restore; `ledger` is the only
+  # axis compiling the ledger module, `ledger-pg` its writer thread and
+  # driver; `admin` is the operator status page; `replication` is the only
+  # axis with `net` and `persist` on together; `render3d` the only one with
+  # the 3D renderer; `ui2d` the CPU half of the slim 2D renderer and
+  # `ui2d,window` its pipeline and event loop. A new feature needs an axis
+  # in the same commit that adds the feature.
+  #
+  # No `cargo fmt --check` on purpose: the codebase is hand-aligned and
+  # rustfmt would rewrite it wholesale. Adopting it belongs in its own commit.
+  axis:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: default,     flags: "" }
+          - { name: net,         flags: "--features net" }
+          - { name: headless,    flags: "--no-default-features" }
+          - { name: persist,     flags: "--no-default-features --features persist" }
+          - { name: ledger,      flags: "--no-default-features --features ledger" }
+          # Without VOID_ENGINE_PG_URL the durable tests skip themselves, so
+          # this proves the axis compiles and its in-memory tests pass. The
+          # database-backed run is the `ledger-pg` job below.
+          - { name: ledger-pg,   flags: "--no-default-features --features ledger-pg" }
+          # The admin page binds real loopback sockets in its tests, on port 0.
+          - { name: admin,       flags: "--no-default-features --features admin" }
+          - { name: replication, flags: "--no-default-features --features replication" }
+          # GPU tests skip themselves without an adapter (runners have none),
+          # so this proves the axis compiles and its non-GPU tests pass.
+          - { name: render3d,    flags: "--features render3d" }
+          - { name: ui2d,        flags: "--no-default-features --features ui2d" }
+          - { name: ui2d-window, flags: "--no-default-features --features ui2d,window" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      # `audio` pulls rodio -> alsa-sys, which needs pkg-config and ALSA headers.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Clippy
+        run: cargo clippy --all-targets ${{ matrix.flags }} -- -D warnings
+      # Intra-doc links resolve or not depending on which modules the axis
+      # compiled, so this runs per axis too. `-D warnings` is load-bearing:
+      # plain `cargo doc` exits 0 on a broken link.
+      - name: Doc links
+        run: cargo doc --no-deps ${{ matrix.flags }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Test
+        run: cargo test --all-targets ${{ matrix.flags }}
+
+  # `--all-targets` does not run doctests. The admin module's examples are
+  # the only documentation of how a game calls `expire_reservations` and
+  # `audit_zero_sum`, so an example that stops compiling takes the guidance
+  # with it silently.
+  doctests:
+    name: doctests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo test --doc --no-default-features --features admin
+      - run: cargo test --doc
+
+  # Count assertions. Each suite lives behind a cfg gate (or is just easy to
+  # shrink), and a gate that breaks makes the suite vanish while every axis
+  # above still passes. Asserting the count turns "compiled" into "ran".
+  # These fail when a count goes UP as well as down, so adding a test means
+  # bumping its number here.
+  tests-actually-ran:
+    name: tests actually ran
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Assert suite counts
+        run: |
+          fail=0
+          expect() { # expect <count> <description> <cargo test args...>
+            local n=$1 what=$2; shift 2
+            out=$(cargo test "$@" 2>&1)
+            if echo "$out" | grep -qE "(^|[^0-9])$n passed"; then
+              echo "ok: $n $what"
+            else
+              echo "$out" | tail -30
+              echo "::error::expected $n $what; the cfg gate may be wrong"
+              fail=1
+            fi
+          }
+          # `Replicate` decides what reaches a client and defaults to nothing;
+          # a silent flip would leak component state to nearby players.
+          expect 6  "replicate-classification tests" --lib --no-default-features --features persist persist::registry::replicate_tests::
+          expect 23 "replication tests"     --lib --no-default-features --features replication net::replication::
+          # Encodes a production incident (1,325 entities dropped in 44s).
+          expect 19 "chunking tests"        --lib --features net net::chunk::
+          expect 22 "picking tests"         --lib pick3d::
+          # Runs the real physics sequence; a shrinking count means a
+          # body-and-floor scene stopped being exercised.
+          expect 100 "walking-agent tests"   --lib ai3d::
+          expect 29 "3D narrowphase tests"  --lib collision::narrow3d::
+          expect 12 "heightfield tests"     --lib terrain::heightfield::
+          expect 19 "3D grid tests"         --lib collision::grid3d::
+          expect 44 "rigid-body tests"      --lib physics3d::
+          # Every `renderer::` unit test is render3d-gated (2D has none).
+          expect 46 "renderer tests"        --lib --features render3d renderer::
+          expect 18 "ui2d tests"            --lib --no-default-features --features ui2d,window ui2d::
+          expect 16 "bit-packing tests"     --lib --no-default-features --features replication net::bitpack::
+          # `::`-qualified: a bare `snapshot` also matches net::interp tests.
+          expect 15 "snapshot-packet tests" --lib --no-default-features --features replication net::snapshot::
+          # The only test proving the replication pieces compose across the seam.
+          expect 6  "end-to-end replication tests" --test replication_e2e --no-default-features --features replication
+          expect 16 "snapshot round-trip tests"    --test snapshot_round_trip --no-default-features --features persist
+          expect 4  "crash-recovery tests"         --test crash_recovery --no-default-features --features persist
+          expect 4  "ledger property tests"        --test ledger_properties --no-default-features --features ledger
+          exit $fail
+      # A headless build links no GPU stack. `-e normal` excludes
+      # dev-dependencies, so the shader test's `naga` doesn't count.
+      - name: Headless build links no wgpu
+        run: |
+          if cargo tree -e normal --no-default-features | grep -qiE '(^|[^-])wgpu'; then
+            echo "::error::wgpu present in a headless build; the client feature is leaking"
+            cargo tree -e normal --no-default-features | grep -iE 'wgpu|naga'
+            exit 1
+          fi
+          echo "confirmed: no wgpu in the headless dependency graph"
+
+  ledger-pg:
+    name: durable ledger vs postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: devpw
+          POSTGRES_DB: void_engine
+        ports:
+          - 5432:5432
+        # Without this the job races the container's startup.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VOID_ENGINE_PG_URL: "host=127.0.0.1 port=5432 user=postgres password=devpw dbname=void_engine"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      # The tests skip themselves when the URL is unset, so a misconfigured
+      # environment would look like a pass. Assert they actually ran.
+      - name: Durable ledger tests
+        run: |
+          out=$(cargo test --test ledger_pg --no-default-features --features ledger-pg 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "8 passed" || { echo "::error::expected 8 durable ledger tests; they may have skipped"; exit 1; }
+      - name: Crash matrix
+        run: |
+          out=$(cargo test --test crash_matrix --no-default-features --features ledger-pg -- --test-threads=1 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "4 passed" || { echo "::error::expected 4 crash-matrix tests; they may have skipped"; exit 1; }
+
+  # These tests stop and start Postgres mid-flight, so they can't use a
+  # service container (it can't be controlled from inside the job); the job
+  # owns its own.
+  ledger-outage:
+    name: ledger survives a database outage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Start postgres
+        run: |
+          docker run -d --name ve_pg_ci -e POSTGRES_PASSWORD=devpw -e POSTGRES_DB=void_engine -p 55432:5432 postgres:17-alpine
+          for i in $(seq 1 60); do
+            docker exec ve_pg_ci pg_isready -U postgres && break
+            sleep 1
+          done
+      - name: Outage behaviour
+        env:
+          VOID_ENGINE_PG_URL: "host=127.0.0.1 port=55432 user=postgres password=devpw dbname=void_engine"
+          VOID_ENGINE_PG_CONTAINER: ve_pg_ci
+        run: |
+          out=$(cargo test --test ledger_outage --no-default-features --features ledger-pg -- --test-threads=1 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "3 passed" || { echo "::error::expected 3 outage tests; they may have skipped"; exit 1; }
+      - name: Stop postgres
+        if: always()
+        run: docker rm -f ve_pg_ci || true
+
+  # `benches/hot_paths.rs` exits non-zero when a measured path blows its
+  # budget. Headless plus `replication`: the encode guard names
+  # `net::snapshot`, so without the feature it would compile out. Budgets
+  # are ~3x the recorded baseline so only an algorithmic regression trips
+  # them, not runner noise.
+  perf:
+    name: hot-path budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo bench --no-default-features --features replication

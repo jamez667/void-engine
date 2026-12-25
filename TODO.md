@@ -8,7 +8,7 @@ fix and all of **R1-R5**. The suite spans eight feature axes, clippy clean
 on all of them, CI and hot-path budget guards in place. (Per-axis test
 totals are not comparable to each other and the older counts in this file
 predate several axes — read them as history, not as a current figure.) CI runs on
-Woodpecker (`.woodpecker.yml`), not GitHub Actions.
+GitHub Actions (`.github/workflows/ci.yml`; Woodpecker 2026-09 to 2026-12).
 
 The engine-side residue is small and named: a second remembered size for
 continuation chunks, a per-call `Vec` in `SnapshotPacket::encode`, the
@@ -62,7 +62,7 @@ Severity key:
       passing. Added CI: build, test and clippy across every feature axis,
       plus the hot-path budgets as a separate job. Originally
       `.github/workflows/ci.yml`; migrated to `.woodpecker.yml` in `e15ff2f`,
-      which is the live config — the Actions workflow is deleted.
+      and moved back to Actions on 2026-12-25 (Woodpecker retired).
 
       No `cargo fmt --check` gate: rustfmt would rewrite ~586 sites and undo
       the hand-aligned style this codebase uses throughout. Adopting it is a
