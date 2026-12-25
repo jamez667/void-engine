@@ -82,6 +82,18 @@ steps:
       # pass — which is what catches a broken cfg, a stale vertex layout
       # or a doc link into a module no other axis builds.
       - cargo clippy --all-targets --features render3d -- -D warnings
+      # `ui2d` is the slim 2D/HUD renderer (see docs/specs/01-ui2d.md).
+      # Two sub-axes, because the feature deliberately does not imply
+      # `window`: plain `ui2d` compiles the CPU-side half (SDF canvas,
+      # glyph/icon rasterisation, pointer events) against `wgpu` types
+      # alone, and `ui2d,window` additionally pulls in `renderer` and
+      # `window` (the pipeline, the draw call, the winit event loop),
+      # which need a live `GpuContext`/`winit::Window` the same way the
+      # existing `Renderer` does. Checking both is what would have caught
+      # `renderer`/`window` silently requiring `window` to compile while
+      # the module docs claimed otherwise.
+      - cargo clippy --all-targets --no-default-features --features ui2d -- -D warnings
+      - cargo clippy --all-targets --no-default-features --features ui2d,window -- -D warnings
 
       # Intra-doc links, on every axis, for the same reason clippy runs on
       # every axis: a link resolves or not depending on which modules the
@@ -103,6 +115,8 @@ steps:
       - cargo doc --no-deps --no-default-features --features admin
       - cargo doc --no-deps --no-default-features --features replication
       - cargo doc --no-deps --features render3d
+      - cargo doc --no-deps --no-default-features --features ui2d
+      - cargo doc --no-deps --no-default-features --features ui2d,window
       - unset RUSTDOCFLAGS
 
       - cargo test --all-targets
@@ -119,6 +133,8 @@ steps:
       # so parallel runs cannot collide.
       - cargo test --all-targets --no-default-features --features admin
       - cargo test --all-targets --features render3d
+      - cargo test --all-targets --no-default-features --features ui2d
+      - cargo test --all-targets --no-default-features --features ui2d,window
 
       # `--all-targets` does NOT run doctests, so every `cargo test` step
       # above skips them. The admin module's examples are the only
@@ -255,6 +271,19 @@ steps:
         echo "$out"
         echo "$out" | grep -q "35 passed" || {
           echo "expected 35 renderer tests; the render3d cfg gate may be wrong"
+          exit 1
+        }
+
+      # ui2d's own suite: shapes/canvas/atlas/pointer/text/svg all behind
+      # plain `ui2d`, `renderer`/`window` only behind `ui2d,window`. Both
+      # gates are easy to get subtly wrong the same way `render3d`'s is —
+      # a broken cfg makes the module vanish while `cargo test --features
+      # ui2d,window` above still reports success.
+      - |
+        out=$(cargo test --lib --no-default-features --features ui2d,window ui2d:: 2>&1)
+        echo "$out"
+        echo "$out" | grep -q "18 passed" || {
+          echo "expected 18 ui2d tests; the ui2d/window cfg gate may be wrong"
           exit 1
         }
 

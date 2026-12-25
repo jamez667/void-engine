@@ -75,6 +75,9 @@ pub fn main_pipeline_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
+// Only the windowed `Renderer` owns one; `client` without `window` (ui2d,
+// the Android character build) compiles this module for its format/state.
+#[cfg(feature = "window")]
 pub(super) struct DepthBuffer {
     pub view: wgpu::TextureView,
     // Held so the view stays valid; the texture is never touched again.
@@ -84,6 +87,7 @@ pub(super) struct DepthBuffer {
     _tex: wgpu::Texture,
 }
 
+#[cfg(feature = "window")]
 impl DepthBuffer {
     /// Allocate the depth texture at surface size.
     ///

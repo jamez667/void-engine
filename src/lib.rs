@@ -115,6 +115,17 @@ pub mod time;
 /// `window` feature).
 #[cfg(all(feature = "client", feature = "window"))]
 pub mod ui;
+/// A slim, 2D-only renderer for tool/HUD-style apps: one wgpu pass, SDF
+/// primitives, TrueType text via a glyph atlas, RGBA/SVG textures, and
+/// unified mouse+touch pointer events — no ECS, no fixed-timestep loop,
+/// redraws only on demand. Client-only; see `docs/specs/01-ui2d.md`.
+///
+/// Separate from `crate::ui` (the `Batch`-drawn immediate-mode widgets
+/// used by the fixed-timestep game loop) rather than layered on it — that
+/// module's widgets assume `fx`'s batch renderer and `App`'s ~62Hz poll,
+/// both of which this exists specifically to not need.
+#[cfg(feature = "ui2d")]
+pub mod ui2d;
 pub mod util;
 /// Blocky voxel volumes: the rock under a heightfield, which can hold a
 /// tunnel where a heightfield cannot.

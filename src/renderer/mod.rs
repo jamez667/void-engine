@@ -1,4 +1,4 @@
-//! wgpu renderer. This module owns the [`Renderer`] struct definition,
+//! wgpu renderer. This module owns the `Renderer` struct definition,
 //! `resize`, and the small queue/accessor surface; the two bulky halves
 //! live in sibling child modules:
 //!
@@ -35,6 +35,16 @@ pub mod scene3d;
 pub mod sky3d;
 #[cfg(feature = "render3d")]
 pub mod grade3d;
+/// Render a 3D scene from a [`camera::Camera3D`] into a texture with no
+/// window: the real render3d/shadow3d/sky3d path, headless. For `cam-sim`
+/// (`4runner-screen/cam-sim`); does not touch `Renderer`/`GpuContext`.
+#[cfg(feature = "render3d")]
+pub mod headless3d;
+/// Non-blocking N-slot staging-buffer readback ring, for a headless loop
+/// (`cam-sim`) that cannot afford `Maintain::Wait`. Independent of
+/// `headless3d`'s pipelines — works with any `wgpu::Texture`.
+#[cfg(feature = "render3d")]
+pub mod readback_ring;
 #[cfg(feature = "window")]
 mod postprocess;
 /// Public because the depth format and the main pipeline's depth state are

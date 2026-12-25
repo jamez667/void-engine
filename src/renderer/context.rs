@@ -4,20 +4,37 @@ use winit::window::Window;
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    pub surface: wgpu::Surface<'static>,
+    /// `None` for a headless context built by [`GpuContext::new_headless`]
+    /// — there is no window to own a swapchain for. Every other field
+    /// still holds a real size/format, since `ui2d::Renderer` sizes and
+    /// formats its own offscreen target from them regardless of whether a
+    /// live surface backs this context.
+    pub surface: Option<wgpu::Surface<'static>>,
     pub surface_config: wgpu::SurfaceConfiguration,
     pub format: wgpu::TextureFormat,
 }
 
 impl GpuContext {
     pub fn new(window: std::sync::Arc<Window>) -> Self {
-        pollster::block_on(Self::new_async(window))
+        pollster::block_on(Self::new_async(window, wgpu::Backends::all()))
     }
 
-    async fn new_async(window: std::sync::Arc<Window>) -> Self {
+    /// Like [`GpuContext::new`], but probes only `backends` rather than
+    /// every backend `wgpu` knows about. `GpuContext` is shared with the
+    /// engine's game renderer, so `new` keeps probing everything — this is
+    /// an opt-in for callers (currently just `ui2d`'s window/offscreen run
+    /// loops) that know their one target backend up front and want to skip
+    /// enumerating/discarding the others (each probed backend pulls in its
+    /// own loader and adapter enumeration, which is most of cold start's
+    /// `GpuContext::new` cost — see `docs/specs/03-ui2d-performance.md` P3).
+    pub fn new_with_backends(window: std::sync::Arc<Window>, backends: wgpu::Backends) -> Self {
+        pollster::block_on(Self::new_async(window, backends))
+    }
+
+    async fn new_async(window: std::sync::Arc<Window>, backends: wgpu::Backends) -> Self {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends,
             ..Default::default()
         });
         let surface = instance
@@ -87,7 +104,87 @@ impl GpuContext {
         Self {
             device,
             queue,
-            surface,
+            surface: Some(surface),
+            surface_config,
+            format,
+        }
+    }
+
+    /// A headless counterpart of [`GpuContext::new`]: a device/queue pair
+    /// with no window and no swapchain, for `ui2d`'s offscreen run loop
+    /// (`ui2d::offscreen::run_offscreen`) — bench/screenshot modes that
+    /// must never open a window. `width`/`height` seed `surface_config`
+    /// purely as "what size to render", matching `Ui2dApp::window_size`;
+    /// nothing here ever calls `configure` on a real surface, since there
+    /// is none.
+    ///
+    /// Picks a plain `Rgba8Unorm` target rather than an `*Srgb` one and
+    /// skips the windowed path's format-capability probe (there is no
+    /// surface to ask `get_capabilities`) — `Rgba8Unorm` is universally
+    /// renderable and matches what `ui2d::Renderer::new` already strips a
+    /// windowed swapchain down to (see its own doc comment on why ui2d
+    /// never wants an sRGB-encoding target), so colours read back
+    /// identically to a windowed run.
+    pub fn new_headless(width: u32, height: u32) -> Self {
+        pollster::block_on(Self::new_headless_async(width, height, wgpu::Backends::all()))
+    }
+
+    /// Like [`GpuContext::new_headless`], but probes only `backends` — see
+    /// [`GpuContext::new_with_backends`]'s doc comment for why this is a
+    /// separate opt-in rather than a change to `new_headless` itself.
+    pub fn new_headless_with_backends(width: u32, height: u32, backends: wgpu::Backends) -> Self {
+        pollster::block_on(Self::new_headless_async(width, height, backends))
+    }
+
+    async fn new_headless_async(width: u32, height: u32, backends: wgpu::Backends) -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("no GPU adapter found");
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: None,
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits { max_storage_buffers_per_shader_stage: adapter.limits().max_storage_buffers_per_shader_stage.min(16), ..wgpu::Limits::default() },
+                    memory_hints: Default::default(),
+                },
+                None,
+            )
+            .await
+            .expect("device request failed");
+        device.on_uncaptured_error(Box::new(|err| {
+            log::error!("[wgpu] uncaptured error: {err}");
+            panic!("wgpu fatal: {err}");
+        }));
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            // Unused without a real surface to configure — kept `Fifo` so
+            // it reads the same as the windowed path's forced value.
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+
+        Self {
+            device,
+            queue,
+            surface: None,
             surface_config,
             format,
         }
@@ -99,7 +196,9 @@ impl GpuContext {
         }
         self.surface_config.width = width;
         self.surface_config.height = height;
-        self.surface.configure(&self.device, &self.surface_config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.surface_config);
+        }
     }
 
     /// Swap the present mode (Fifo = vsync on, Mailbox/Immediate = vsync off)
@@ -115,6 +214,8 @@ impl GpuContext {
         };
         if self.surface_config.present_mode == target { return; }
         self.surface_config.present_mode = target;
-        self.surface.configure(&self.device, &self.surface_config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.surface_config);
+        }
     }
 }

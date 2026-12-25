@@ -31,6 +31,13 @@ toml = { version = "0.8", default-features = false, features = ["parse"], option
 openxr = { version = "0.19", optional = true }   # loads openxr_loader.dll at runtime
 ash = { version = "0.38", optional = true }
 wgpu-hal = { version = "22", features = ["vulkan"], optional = true }
+# `ui2d`: TrueType rasterisation for the glyph atlas.
+fontdue = { version = "0.9", optional = true }
+# `ui2d`: SVG -> RGBA rasterisation for icons and camera-feed art.
+# Re-exports the exact `usvg`/`tiny_skia` versions it was built against
+# (`resvg::usvg`, `resvg::tiny_skia`), so this is the only new dependency
+# ui2d's SVG path needs rather than two more, independently-versioned ones.
+resvg = { version = "0.51", optional = true }
 glam = { version = "0.29", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
@@ -113,6 +120,22 @@ client = ["dep:wgpu"]
 # (and the `android-activity` backend it would otherwise pull in) is never
 # linked.
 window = ["dep:winit", "client"]
+
+# A slim, 2D-only GPU path for tool/HUD-style apps that want fast, mostly
+# idle UI and nothing else: one wgpu render pass (no postprocess, shadows,
+# lights or godrays), anti-aliased SDF primitives, TrueType text via a
+# glyph atlas, RGBA/SVG textures, and unified mouse+touch pointer events.
+# No ECS, no fixed-timestep loop — `ui2d` redraws only on demand instead
+# of running `App`/`ClientApp`'s ~62Hz poll, which is the point: an idle
+# frame costs nothing. See `docs/specs/01-ui2d.md` and `src/ui2d/`.
+#
+# Implies `client` for `wgpu`/`GpuContext`, which this reuses rather than
+# standing up a second device. Deliberately does not imply `window` —
+# `src/ui2d/window.rs`, the winit integration and on-demand event loop,
+# is gated on `window` separately, so a consumer hosting its own surface
+# (same shape as the Android `character` build under plain `client`) can
+# take the renderer without winit.
+ui2d = ["client", "dep:fontdue", "dep:resvg"]
 
 # The 3D render path: `Vertex3D`, `Mesh3D`, and the pipeline and shader
 # that draw them. Phase 2 of `docs/3d-spec.md`.

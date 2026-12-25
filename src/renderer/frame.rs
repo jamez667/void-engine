@@ -148,13 +148,19 @@ impl Renderer {
         // that once. Swallowing them (the old `Err(_) => return`) left the
         // window black permanently and silently, because nothing else in the
         // engine ever reconfigures the surface outside `resize`.
-        let surface_tex = match self.gpu.surface.get_current_texture() {
+        // This path only ever runs on a windowed `GpuContext` (the client
+        // renderer always builds one from a real window), so `surface` is
+        // always `Some` here — `ui2d`'s offscreen path never touches
+        // `Renderer`/`end_frame` at all, it renders through
+        // `ui2d::Renderer::render_offscreen` instead.
+        let surface = self.gpu.surface.as_ref().expect("end_frame called on a headless GpuContext");
+        let surface_tex = match surface.get_current_texture() {
             Ok(t) => t,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 let (w, h) = (self.gpu.surface_config.width, self.gpu.surface_config.height);
                 log::warn!("surface lost/outdated; reconfiguring at {w}x{h}");
-                self.gpu.surface.configure(&self.gpu.device, &self.gpu.surface_config);
-                match self.gpu.surface.get_current_texture() {
+                surface.configure(&self.gpu.device, &self.gpu.surface_config);
+                match surface.get_current_texture() {
                     Ok(t) => t,
                     // Still bad after a reconfigure: skip this frame rather
                     // than spin. The next frame retries from the top.

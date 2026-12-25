@@ -51,6 +51,8 @@ CI runs on self-hosted **Woodpecker** (`.woodpecker.yml`), not GitHub Actions �
 
 In `//!` module docs and type-level docs, intra-doc links like ``[`foo`]`` do **not** resolve against items in the same file (rustdoc resolves module headers before those items are in scope). Qualify with `crate::path` from the start, inline or as a reference definition — this only fails under the `-D warnings` doc gate, so it surfaces late.
 
+The Woodpecker runner has no GPU: a test that needs a wgpu adapter must skip (return early) when `request_adapter` yields none, never `expect` one — `GpuContext::new_headless` panics without an adapter. Links into a feature-gated module (e.g. `ui2d`'s `window`-only half) or to a private item can't be intra-doc links from code compiled without it; write them as plain code spans.
+
 `TODO.md` entries accrete status notes at the bottom over time without the header checkbox/summary being revised — read an entry end to end before trusting its header; the header is the half that's more likely to be stale.
 
 ## Consumers
