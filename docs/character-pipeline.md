@@ -111,7 +111,9 @@ Each command opens the config's `[blend] file` first unless it's already loaded.
   `[clips] out` by default).
 - `prep <cfg>` — just the scene fixes, nothing written (for checking prep's log).
 - `retarget <cfg> <in.fbx> <out.vclip> <name> [preview_dir]` — retargets a Mixamo-style FBX
-  clip onto `[export] rig` using the `[retarget] preset`, writes a `.vclip`. Env vars:
+  clip onto `[export] rig` using the `[retarget] preset`, writes a `.vclip`. The input can also be
+  a `.motion.npz` (a captured motion under the same names, e.g. from video; `retarget.Motion`
+  has the layout). Env vars:
   `VCX_INPLACE=1` strips hip travel and records a loop `speed`; `VCX_PSTEP=n` renders a preview
   frame every *n* frames into `preview_dir`; `VCX_DEBUG=n` prints *n* frames' joint positions.
 

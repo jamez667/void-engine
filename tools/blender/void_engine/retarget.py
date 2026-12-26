@@ -1,6 +1,8 @@
 """Retarget an FBX animation (Mixamo-style) onto a character's rig and save it as a .vclip:
 
-    void retarget <config.toml> <in.fbx> <out.vclip> <name> [preview dir]
+    void retarget <config.toml> <in.fbx | in.motion.npz> <out.vclip> <name> [preview dir]
+
+A .motion.npz (see Motion) is a captured motion, e.g. from video, under the same source names.
 
 The rig is the config's [export] rig, the bone map [retarget] preset: a name in presets/
 ("mhx") or a .json path relative to the config. Its limbs go to FK; each source bone's world
@@ -17,7 +19,7 @@ import json
 import os
 
 import bpy
-from mathutils import Euler, Matrix, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import config
 from . import export as vx
@@ -69,6 +71,30 @@ class Source:
     def has(self, b): return (self.root_obj and b == self.root) or self.M + b in self.S.pose.bones
     def rest(self, b): return self.W0 if self.root_obj and b == self.root else self.W0 @ self.S.data.bones[self.M + b].matrix_local
     def pose(self, b): return self.S.matrix_world.copy() if self.root_obj and b == self.root else self.S.matrix_world @ self.S.pose.bones[self.M + b].matrix
+
+
+class Motion:
+    """A captured motion (.motion.npz, e.g. from video) in place of an FBX: joints under the
+    source's short names, a T-pose `rest` (J x 3, Z-up metres) where every joint's rotation is
+    the identity, and per frame world `pos` (F x J x 3) and `rot` (F x J x 4, w x y z) quaternions.
+    No armature: a pose is read at the scene's current frame, the clip running from frame 0."""
+
+    def __init__(self, path):
+        import numpy as np
+        d = np.load(path)
+        self.idx = {str(n): i for i, n in enumerate(d["names"])}
+        self.rest_p, self.pos, self.q = d["rest"], d["pos"], d["rot"]
+        sc = bpy.context.scene
+        sc.render.fps, sc.render.fps_base = int(round(float(d["fps"]))), 1.0
+        self.f0, self.f1 = 0, len(self.pos) - 1
+
+    def has(self, b): return b in self.idx
+    def rest(self, b): return Matrix.Translation(Vector(self.rest_p[self.idx[b]].tolist()))
+
+    def pose(self, b):
+        f = min(max(bpy.context.scene.frame_current, self.f0), self.f1)
+        j = self.idx[b]
+        return Matrix.Translation(Vector(self.pos[f, j].tolist())) @ Quaternion(self.q[f, j].tolist()).to_matrix().to_4x4()
 
 
 def rot(m): return m.to_3x3().normalized().to_quaternion()
@@ -181,6 +207,6 @@ def main(cfg, args):
         return 2
     rig = bpy.data.objects[cfg["export"]["rig"]]
     p = load_preset(cfg)
-    src = Source(args[0], p["source_root"])
+    src = Motion(args[0]) if args[0].endswith(".npz") else Source(args[0], p["source_root"])
     retarget(rig, src, p, args[1], args[2], args[3] if len(args) > 3 else None)
     return 0
