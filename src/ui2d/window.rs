@@ -122,6 +122,12 @@ pub trait Ui2dApp: Send + 'static {
     /// input conduit, so it never goes through the input channel the render
     /// thread otherwise reads (see that module's doc comment).
     fn scripted_input(&mut self, _now: Instant) -> (Vec<PointerEvent>, Option<Instant>) { (Vec::new(), None) }
+
+    /// Asked when an idle wait ends at a [`Ui2dApp::scripted_input`]
+    /// deadline with no other message: `false` skips the frame and goes
+    /// back to waiting. Lets that deadline serve as a cheap poll of outside
+    /// state (redraw only when it changed) rather than a frame every time.
+    fn wants_frame(&mut self) -> bool { true }
 }
 
 /// Woken on the winit thread when the render thread decides to exit on its

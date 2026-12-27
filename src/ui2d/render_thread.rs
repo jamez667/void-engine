@@ -174,7 +174,7 @@ pub(crate) fn drive<A: Ui2dApp>(
             let (_, next) = app.scripted_input(Instant::now());
             match wait(&rx, next) {
                 Wake::Msg(msg) => if apply(&mut app, &mut renderer, msg) { return; },
-                Wake::Timeout => {}
+                Wake::Timeout => if !app.wants_frame() { continue; },
                 Wake::Disconnected => return,
             }
         }
