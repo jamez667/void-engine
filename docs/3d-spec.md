@@ -648,6 +648,8 @@ reverted.
 
 ## 10. The 3D frame's passes, as built (2026-09-27)
 
+**Culling** (`cull.rs`, 2026-12-28): each uploaded mesh keeps a sphere round its vertices. Before the passes, every queued draw is tested against the camera's frustum and the sun's shadow box. A draw neither can see takes no instance slot; the rest draw only in the passes that see them (the slot's `SEEN` / `CASTS` bits). A draw outside the volume could only produce clipped triangles, so nothing visible changes. In Saltines' city this took the frame from ~95 ms to ~2 ms: the shadow box is tens of metres across, and the old shadow pass redrew every tile in the city.
+
 When a frame has 3D in it (meshes queued, or a sky set), `end_frame` runs:
 
 1. **`shadow3d_pass`:** depth only, from the directional light, as before.

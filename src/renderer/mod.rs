@@ -26,6 +26,9 @@ pub mod render3d;
 /// Retained meshes addressed by handle. Feature `render3d`.
 #[cfg(feature = "render3d")]
 pub mod mesh_store;
+/// Skipping draws a pass can't see. Feature `render3d`.
+#[cfg(feature = "render3d")]
+pub mod cull;
 /// Directional shadow mapping for the 3D path. Feature `render3d`.
 #[cfg(feature = "render3d")]
 pub mod shadow3d;

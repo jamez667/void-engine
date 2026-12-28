@@ -13,6 +13,12 @@
 
 use super::*;
 
+/// `slot_vis` bits: the main pass draws the slot, the shadow pass does.
+#[cfg(feature = "render3d")]
+const SEEN: u8 = 1;
+#[cfg(feature = "render3d")]
+const CASTS: u8 = 2;
+
 /// Grow the given vertex/index buffers to fit `batch.vertices` /
 /// `batch.indices` (doubling on overflow), then upload the batch's
 /// contents. Shared by the main + offscreen batch upload paths so a bug
@@ -219,6 +225,26 @@ impl Renderer {
         // happens exactly once: `HashMap` iteration order is not stable
         // across two traversals, so regrouping at draw time would pair
         // instances with the wrong transforms.
+        //
+        // A draw neither the camera nor the sun's shadow map can see takes
+        // no slot; `slot_vis` holds, per slot, which passes draw it
+        // (`SEEN` the main pass, `CASTS` the shadow pass). See `cull`.
+        #[cfg(feature = "render3d")]
+        let cam_frustum = self.camera_3d.as_ref().map(|c| super::cull::Frustum::new(&glam::Mat4::from_cols_array_2d(&c.build_uniform().view_proj)));
+        #[cfg(feature = "render3d")]
+        let sun_frustum = self.sun_3d.map(|(dir, radius)| super::cull::Frustum::new(&super::shadow3d::light_view_proj(dir, glam::Vec3::ZERO, radius)));
+        #[cfg(feature = "render3d")]
+        let vis = |d: &super::mesh_store::MeshDraw| -> u8 {
+            let Some(mesh) = self.meshes.get(d.handle) else { return 0 };
+            let mut b = mesh.bounds.transformed(&d.model);
+            // Swaying vertices move up to about this far.
+            b.radius += self.meshes.sway(d.handle);
+            let seen = cam_frustum.as_ref().map_or(true, |f| f.sees(&b));
+            let casts = sun_frustum.as_ref().is_some_and(|f| f.sees(&b));
+            seen as u8 * SEEN | casts as u8 * CASTS
+        };
+        #[cfg(feature = "render3d")]
+        let mut slot_vis: Vec<u8> = Vec::new();
         #[cfg(feature = "render3d")]
         let mesh_order: Vec<(super::mesh_store::MeshHandle, u32)> = {
             let mut order = Vec::new();
@@ -226,8 +252,13 @@ impl Renderer {
                 let grouped = super::mesh_store::group_by_mesh(&self.pending_draws);
                 let mut slot = 0u64;
                 for (handle, instances) in grouped {
-                    order.push((handle, instances.len() as u32));
-                    for d in instances {
+                    let kept: Vec<_> = instances.into_iter().map(|d| (d, vis(d))).filter(|(_, v)| *v != 0).collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    order.push((handle, kept.len() as u32));
+                    for (d, v) in kept {
+                        slot_vis.push(v);
                         let u = super::render3d::InstanceUniform {
                             model: d.model.to_cols_array_2d(),
                             tint: d.color,
@@ -254,7 +285,7 @@ impl Renderer {
             let mut order = Vec::new();
             if let Some(r3d) = self.render3d.as_ref() {
                 let first = mesh_order.iter().map(|(_, n)| *n).sum::<u32>();
-                let mut draws: Vec<&super::mesh_store::MeshDraw> = self.pending_transparent.iter().collect();
+                let mut draws: Vec<&super::mesh_store::MeshDraw> = self.pending_transparent.iter().filter(|d| vis(d) & SEEN != 0).collect();
                 draws.sort_by(|a, b| b.model.w_axis.truncate().length().total_cmp(&a.model.w_axis.truncate().length()));
                 for (i, d) in draws.into_iter().enumerate() {
                     let slot = first + i as u32;
@@ -745,6 +776,10 @@ impl Renderer {
                         wgpu::IndexFormat::Uint32,
                     );
                     for _ in 0..*count {
+                        if slot_vis[slot as usize] & CASTS == 0 {
+                            slot += 1;
+                            continue;
+                        }
                         let offset = slot as u64 * r3d.instance_stride;
                         spass.set_bind_group(
                             1,
@@ -787,7 +822,7 @@ impl Renderer {
                         spass.set_bind_group(0, &self.sky_pass.bg, &[]);
                         spass.draw(0..3, 0..1);
                     }
-                    self.draw_scene_3d(&mut spass, r3d, &mesh_order, &transparent_order);
+                    self.draw_scene_3d(&mut spass, r3d, &mesh_order, &slot_vis, &transparent_order);
                 }
                 // God rays: from the sun while it's up, else the moon, if it's
                 // on screen ahead of the camera.
@@ -1094,6 +1129,7 @@ impl super::Renderer {
         pass: &mut wgpu::RenderPass<'a>,
         r3d: &'a super::render3d::Render3D,
         mesh_order: &[(super::mesh_store::MeshHandle, u32)],
+        slot_vis: &[u8],
         transparent_order: &[(super::mesh_store::MeshHandle, u32)],
     ) {
                 if !self.pending_draws.is_empty() {
@@ -1128,6 +1164,10 @@ impl super::Renderer {
                             wgpu::IndexFormat::Uint32,
                         );
                         for _ in 0..*count {
+                            if slot_vis[slot as usize] & SEEN == 0 {
+                                slot += 1;
+                                continue;
+                            }
                             let offset = slot as u64 * r3d.instance_stride;
                             pass.set_bind_group(
                                 1,

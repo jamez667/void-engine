@@ -111,6 +111,8 @@ pub struct GpuMesh3D {
     pub(super) vertex_buffer: wgpu::Buffer,
     pub(super) index_buffer: wgpu::Buffer,
     pub(super) index_count: u32,
+    /// Round its vertices, for culling.
+    pub(super) bounds: super::cull::Bounds,
 }
 
 impl GpuMesh3D {
@@ -136,6 +138,7 @@ impl GpuMesh3D {
             vertex_buffer,
             index_buffer,
             index_count: mesh.indices.len() as u32,
+            bounds: super::cull::Bounds::of(mesh.vertices.iter().map(|v| glam::Vec3::from(v.pos))),
         })
     }
 
