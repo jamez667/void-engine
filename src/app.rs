@@ -91,6 +91,9 @@ pub trait ClientApp: App {
         alpha: f32,
     );
     fn on_resize(&mut self, _width: u32, _height: u32) {}
+    /// The window is closing: the last chance to save. Called once, before
+    /// the event loop exits.
+    fn on_close(&mut self, _world: &mut World) {}
     /// Window title. Override to name your window; default keeps the
     /// engine generic. Called once at `resumed`, so a static string is
     /// enough — no need to react to state changes here.
@@ -266,7 +269,10 @@ impl<A: ClientApp> ApplicationHandler for Handler<A> {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.app.on_close(&mut self.world);
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(size.width, size.height);

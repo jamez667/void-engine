@@ -37,6 +37,7 @@ struct InstanceUniform {
     // many differently tinted objects without re-uploading its vertices.
     tint: vec4<f32>,
     // x: surface detail strength, 0 for none. See `surface_detail`.
+    // y: sway. z: glow, the mesh's own light. w: 1 to skip fog.
     detail: vec4<f32>,
 };
 
@@ -406,7 +407,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var hemi = mix(shadow.ground_wrap.rgb, shadow.sky_ambient.rgb, n.z * 0.5 + 0.5) * shadow.sky_ambient.w;
     let missed = 1.0 - lit_by * min(diffuse, 1.0);
     hemi = hemi * mix(vec3<f32>(1.0), shadow.shadow_tint.rgb, missed * shadow.shadow_tint.w);
-    let shade = hemi + direct + point_light_contribution(in.world_pos, n);
+    let shade = hemi + direct + point_light_contribution(in.world_pos, n) + instance.detail.z;
     var out = colour * shade;
 
     // Fog: into the sky's air along this view, with distance, thickest low

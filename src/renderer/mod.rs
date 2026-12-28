@@ -613,6 +613,13 @@ impl Renderer {
         self.meshes.set_detail(handle, strength)
     }
 
+    /// Let a retained mesh light itself; see
+    /// [`mesh_store::MeshStore::set_glow`].
+    #[cfg(feature = "render3d")]
+    pub fn set_mesh_glow(&mut self, handle: mesh_store::MeshHandle, strength: f32) -> bool {
+        self.meshes.set_glow(handle, strength)
+    }
+
     /// Free a retained mesh. Handles to it stop resolving.
     #[cfg(feature = "render3d")]
     pub fn remove_mesh(&mut self, handle: mesh_store::MeshHandle) -> bool {

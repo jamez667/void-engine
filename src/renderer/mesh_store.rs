@@ -107,6 +107,9 @@ struct Slot {
     /// How much this mesh bends in the wind and round what pushes
     /// through it; 0 for not at all. See [`MeshStore::set_sway`].
     sway: f32,
+    /// How much this mesh lights itself; 0 for not at all. See
+    /// [`MeshStore::set_glow`].
+    glow: f32,
 }
 
 /// Uploaded meshes, addressed by [`MeshHandle`].
@@ -155,11 +158,12 @@ impl MeshStore {
             // A new mesh in an old slot starts plain, whatever was there.
             slot.detail = 0.0;
             slot.sway = 0.0;
+            slot.glow = 0.0;
             return Ok(MeshHandle { index, generation: slot.generation });
         }
 
         let index = self.slots.len() as u32;
-        self.slots.push(Slot { mesh: Some(gpu), generation: 0, detail: 0.0, sway: 0.0 });
+        self.slots.push(Slot { mesh: Some(gpu), generation: 0, detail: 0.0, sway: 0.0, glow: 0.0 });
         Ok(MeshHandle { index, generation: 0 })
     }
 
@@ -220,6 +224,27 @@ impl MeshStore {
         }
         self.slots[handle.index as usize].sway = strength.max(0.0);
         true
+    }
+
+    /// Let a mesh light itself: lamps, headlights, lit windows. Its colour
+    /// is added on top of whatever light falls on it, `strength` times, so
+    /// at 1 it shows its own colour in the dark. Fog still covers it.
+    ///
+    /// Kept through [`Self::replace`].
+    pub fn set_glow(&mut self, handle: MeshHandle, strength: f32) -> bool {
+        if !self.contains(handle) {
+            return false;
+        }
+        self.slots[handle.index as usize].glow = strength.max(0.0);
+        true
+    }
+
+    /// How much the mesh lights itself; 0 for a stale handle.
+    pub fn glow(&self, handle: MeshHandle) -> f32 {
+        match self.slots.get(handle.index as usize) {
+            Some(slot) if slot.generation == handle.generation && slot.mesh.is_some() => slot.glow,
+            _ => 0.0,
+        }
     }
 
     /// How much the mesh sways; 0 for a stale handle.
@@ -353,7 +378,7 @@ mod tests {
         let mut store = MeshStore::new();
         // No device needed to exercise the slot bookkeeping: insert the
         // slots by hand, which is what `insert` does around the upload.
-        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0, sway: 0.0 });
+        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0, sway: 0.0, glow: 0.0 });
         let stale = MeshHandle { index: 0, generation: 0 };
 
         // Occupy, free, then reoccupy the same index.
@@ -372,7 +397,7 @@ mod tests {
     #[test]
     fn a_stale_handle_neither_sets_nor_reads_detail() {
         let mut store = MeshStore::new();
-        store.slots.push(Slot { mesh: None, generation: 1, detail: 0.7, sway: 0.0 });
+        store.slots.push(Slot { mesh: None, generation: 1, detail: 0.7, sway: 0.0, glow: 0.0 });
         let stale = MeshHandle { index: 0, generation: 0 };
         assert!(!store.set_detail(stale, 1.0));
         assert_eq!(store.detail(stale), 0.0);
@@ -382,7 +407,7 @@ mod tests {
     #[test]
     fn removing_twice_reports_the_second_as_a_no_op() {
         let mut store = MeshStore::new();
-        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0, sway: 0.0 });
+        store.slots.push(Slot { mesh: None, generation: 0, detail: 0.0, sway: 0.0, glow: 0.0 });
         let h = MeshHandle { index: 0, generation: 0 };
         // Slot holds no mesh, so the first remove already reports false.
         assert!(!store.remove(h));
