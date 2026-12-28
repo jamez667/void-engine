@@ -40,14 +40,17 @@ impl GpuContext {
         let surface = instance
             .create_surface(SurfaceTarget::Window(Box::new(window.clone())))
             .unwrap();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .expect("no GPU adapter found");
+        let adapter = match chosen_adapter(&instance, backends, Some(&surface)) {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                })
+                .await
+                .expect("no GPU adapter found"),
+        };
 
         let (device, queue) = adapter
             .request_device(
@@ -141,14 +144,17 @@ impl GpuContext {
             backends,
             ..Default::default()
         });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .expect("no GPU adapter found");
+        let adapter = match chosen_adapter(&instance, backends, None) {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+                .expect("no GPU adapter found"),
+        };
 
         let (device, queue) = adapter
             .request_device(
@@ -218,4 +224,23 @@ impl GpuContext {
             surface.configure(&self.device, &self.surface_config);
         }
     }
+}
+
+/// The adapter named by `VOID_GPU`, if set: the first whose name ends with
+/// it, ignoring case, that can draw to `surface`. On a machine with two
+/// cards, `VOID_GPU="RTX 3080"` keeps a game off the "RTX 3080 Ti" that
+/// something else is busy on. `None` (and a warning, when nothing
+/// matches) falls back to the usual high-performance pick.
+fn chosen_adapter(instance: &wgpu::Instance, backends: wgpu::Backends, surface: Option<&wgpu::Surface>) -> Option<wgpu::Adapter> {
+    let want = std::env::var("VOID_GPU").ok()?.to_lowercase();
+    let adapters = instance.enumerate_adapters(backends);
+    let names: Vec<String> = adapters.iter().map(|a| a.get_info().name).collect();
+    let found = adapters
+        .into_iter()
+        .find(|a| a.get_info().name.to_lowercase().ends_with(&want) && surface.map_or(true, |s| a.is_surface_supported(s)));
+    match &found {
+        Some(a) => log::info!("VOID_GPU: using {:?} ({:?})", a.get_info().name, a.get_info().backend),
+        None => log::warn!("VOID_GPU={want:?} matches none of {names:?}"),
+    }
+    found
 }
