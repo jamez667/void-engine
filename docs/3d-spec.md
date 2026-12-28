@@ -648,6 +648,8 @@ reverted.
 
 ## 10. The 3D frame's passes, as built (2026-09-27)
 
+**Reversed depth** (2026-12-28): `Camera3D` maps the near plane to depth 1 and the far plane to 0, the main pass clears to 0, and 3D pipelines test `Greater`. The sections above that say `Less` and `Clear(1.0)` describe the first build. A float depth buffer is most precise near 0; with plain depth all of that went on the first metre past the 0.1 m near plane, leaving ~40 m steps at 8 km, so a far coast flickered against the sea. Reversed, the precision is spread out with distance. Shadow maps are orthographic and unchanged, as are the character renderer's own passes.
+
 **Culling** (`cull.rs`, 2026-12-28): each uploaded mesh keeps a sphere round its vertices. Before the passes, every queued draw is tested against the camera's frustum and the sun's shadow box. A draw neither can see takes no instance slot; the rest draw only in the passes that see them (the slot's `SEEN` / `CASTS` bits). A draw outside the volume could only produce clipped triangles, so nothing visible changes. In Saltines' city this took the frame from ~95 ms to ~2 ms: the shadow box is tens of metres across, and the old shadow pass redrew every tile in the city.
 
 When a frame has 3D in it (meshes queued, or a sky set), `end_frame` runs:

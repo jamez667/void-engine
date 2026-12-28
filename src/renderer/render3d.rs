@@ -8,7 +8,7 @@
 //! **This is the pipeline that actually uses the depth buffer.** The 2D
 //! pipeline carries `depth_compare: Always` with writes off, which is the
 //! identity and keeps painter's ordering intact (see `depth.rs`). This one
-//! uses `Less` with writes on, because in 3D what occludes what is a
+//! uses `Greater` (reversed depth) with writes on, because in 3D what occludes what is a
 //! property of the geometry rather than of call order. Both are legal in
 //! one pass: depth state is per-pipeline.
 //!
@@ -158,10 +158,10 @@ pub fn depth_state() -> Option<wgpu::DepthStencilState> {
     Some(wgpu::DepthStencilState {
         format: DEPTH_FORMAT,
         depth_write_enabled: true,
-        // `Less`, with the pass clearing to 1.0 and `Camera3D`'s
-        // `perspective_rh` mapping near→0 and far→1. Getting any of those
-        // three out of step blanks the frame.
-        depth_compare: wgpu::CompareFunction::Less,
+        // `Greater`, with the pass clearing to 0.0 and `Camera3D`'s
+        // reversed `perspective_rh` mapping near→1 and far→0. Getting any
+        // of those three out of step blanks the frame.
+        depth_compare: wgpu::CompareFunction::Greater,
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     })
@@ -359,7 +359,7 @@ mod tests {
         let two = super::super::depth::main_pipeline_state().expect("2D state exists");
 
         assert!(three.depth_write_enabled, "3D geometry must write depth");
-        assert_eq!(three.depth_compare, wgpu::CompareFunction::Less);
+        assert_eq!(three.depth_compare, wgpu::CompareFunction::Greater);
 
         assert!(!two.depth_write_enabled, "the 2D path must stay a no-op");
         assert_eq!(two.depth_compare, wgpu::CompareFunction::Always);

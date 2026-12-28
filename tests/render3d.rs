@@ -241,9 +241,9 @@ fn render_with_model(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    // 1.0 = far plane, matching `frame.rs` and
-                    // `Camera3D`'s `perspective_rh` 0..1 range.
-                    load: wgpu::LoadOp::Clear(1.0),
+                    // 0.0 = far plane (reversed depth), matching `frame.rs` and
+                    // `Camera3D`'s reversed `perspective_rh`.
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

@@ -68,7 +68,7 @@ pub fn main_pipeline_state() -> Option<wgpu::DepthStencilState> {
         format: DEPTH_FORMAT,
         depth_write_enabled: MAIN_WRITES_DEPTH,
         // `Always` with writes off is the identity: it reproduces
-        // no-depth-buffer behaviour exactly. A 3D pipeline wants `Less`.
+        // no-depth-buffer behaviour exactly. A 3D pipeline wants `Greater` (reversed depth).
         depth_compare: wgpu::CompareFunction::Always,
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
@@ -136,13 +136,14 @@ impl DepthBuffer {
         })
     }
 
-    /// The attachment for the main pass. Clears to 1.0 (the far plane)
-    /// each frame and stores, so a later pass could sample it.
+    /// The attachment for the main pass. Clears to 0.0 (the far plane,
+    /// depth being reversed: see `Camera3D::build_uniform`) each frame and
+    /// stores, so a later pass could sample it.
     pub fn attachment(&self) -> wgpu::RenderPassDepthStencilAttachment<'_> {
         wgpu::RenderPassDepthStencilAttachment {
             view: &self.view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
+                load: wgpu::LoadOp::Clear(0.0),
                 store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,

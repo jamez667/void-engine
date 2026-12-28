@@ -898,7 +898,7 @@ impl Renderer {
                 // Present whenever the depth texture allocated. The 2D
                 // pipeline's depth state is the identity, so this changes
                 // no 2D pixel; under `render3d` it is what the 3D pipeline
-                // (`Less`, writes on) actually tests against. `None` on a
+                // (`Greater`, writes on) actually tests against. `None` on a
                 // zero-size surface, matching the pipeline's tolerance for
                 // a missing buffer.
                 depth_stencil_attachment: self.depth.as_ref().map(|d| d.attachment()),

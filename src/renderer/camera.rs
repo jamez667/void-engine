@@ -153,9 +153,11 @@ impl Camera3D {
     /// contract 2D already follows via [`world_to_screen_offset`].
     ///
     /// `perspective_rh` (not `_gl`) because it produces the `[0, 1]` depth
-    /// range WebGPU expects, matching the `Clear(1.0)` far-plane the main
-    /// pass uses. `orthographic_rh` was chosen for `Camera2D` for the same
-    /// reason.
+    /// range WebGPU expects. Reversed: near maps to 1 and far to 0, with
+    /// the main pass clearing to 0 and testing `Greater`. A float depth
+    /// buffer has most of its precision near 0, which plain depth spends
+    /// on the first metre; reversed, it lands far away, so a coast 10 km
+    /// off doesn't flicker against the sea at the default near plane.
     pub fn build_uniform(&self) -> CameraUniform {
         let forward = (self.target - self.position).as_vec3();
         // A zero or non-finite forward vector has no orientation to
@@ -170,8 +172,8 @@ impl Camera3D {
         let proj = Mat4::perspective_rh(
             self.fov_y,
             self.aspect_ratio(),
-            self.z_near.max(f32::MIN_POSITIVE),
             self.z_far.max(self.z_near + f32::MIN_POSITIVE),
+            self.z_near.max(f32::MIN_POSITIVE),
         );
         CameraUniform {
             view_proj: (proj * view).to_cols_array_2d(),
@@ -237,11 +239,10 @@ mod tests {
     /// cleared to, or everything is culled on the first frame and the
     /// screen goes black with nothing to point at.
     ///
-    /// `frame.rs` clears depth to 1.0 as the far plane, so the projection
-    /// must map far → 1.0 and near → 0.0. That is `perspective_rh`;
-    /// `perspective_rh_gl` maps to -1..1 and would put the near plane at
-    /// -1, behind the clear value, so every fragment would fail a `Less`
-    /// test once 3D turns one on.
+    /// `frame.rs` clears depth to 0.0 as the far plane (reversed depth),
+    /// so the projection must map far → 0.0 and near → 1.0: `perspective_rh`
+    /// with the planes swapped. `perspective_rh_gl` maps to -1..1 and would
+    /// put the far plane at -1, outside the clip volume.
     #[test]
     fn the_projection_matches_the_depth_buffers_0_to_1_range() {
         let c = cam();
@@ -253,13 +254,13 @@ mod tests {
         let far = m.project_point3(Vec3::new(0.0, -c.z_far, 0.0));
 
         assert!(
-            (near.z - 0.0).abs() < 1e-3,
-            "near plane should map to depth 0, got {}",
+            (near.z - 1.0).abs() < 1e-3,
+            "near plane should map to depth 1, got {}",
             near.z,
         );
         assert!(
-            (far.z - 1.0).abs() < 1e-3,
-            "far plane should map to depth 1 (what frame.rs clears to), got {}",
+            far.z.abs() < 1e-3,
+            "far plane should map to depth 0 (what frame.rs clears to), got {}",
             far.z,
         );
     }
