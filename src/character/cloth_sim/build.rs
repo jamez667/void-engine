@@ -251,7 +251,8 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
     // strength.
     let free: Vec<bool> = (0..c.bones.len()).map(|mut b| loop {
         let name = &c.bones[b].name;
-        if name.starts_with("thigh") || name == "pelvis" || name.starts_with("upper_arm") { break true; }
+        let limb = name.strip_prefix("l_").or_else(|| name.strip_prefix("r_")).unwrap_or(name);
+        if limb.starts_with("thigh") || name == "pelvis" || limb.starts_with("upper_arm") || limb.starts_with("upperarm") { break true; }
         let p = c.bones[b].parent;
         if p < 0 { break false; }
         b = p as usize;
@@ -377,7 +378,7 @@ pub(super) fn build(c: &VChar, role: fn(&str) -> ClothRole, budget: usize) -> Op
     }
     let mut body = shapes_for(c, &CLOTH_BODY);
     for s in &mut body {
-        let pad = match c.bones[s.bone as usize].name.as_str() { "pelvis" => HIP_PAD, n if n.starts_with("pectoral") => BREAST_PAD, _ => BODY_PAD };
+        let pad = match c.bones[s.bone as usize].name.as_str() { "pelvis" => HIP_PAD, n if n.contains("pectoral") => BREAST_PAD, _ => BODY_PAD };
         let grow = |a: Vec3| a * (a.length() + pad) / a.length().max(1e-6);
         s.axes = Mat3::from_cols(grow(s.axes.x_axis), grow(s.axes.y_axis), grow(s.axes.z_axis));
     }

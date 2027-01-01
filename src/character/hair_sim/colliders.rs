@@ -5,6 +5,7 @@
 use glam::{DMat4, DVec3, DVec4, Mat3, Vec3};
 
 use crate::character::format::{Material, MAT_SKIN, VChar};
+use crate::character::skeleton::find_bone;
 
 use super::cell;
 
@@ -194,7 +195,8 @@ pub fn body_shapes(c: &VChar) -> Vec<BodyShape> { shapes_for(c, &BODY) }
 
 /// Colliders fitted to her skin around each listed bone (see [`BODY`]).
 pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape> {
-    let named = |n: &str| c.bones.iter().position(|b| b.name == n);
+    let names: Vec<&str> = c.bones.iter().map(|b| b.name.as_str()).collect();
+    let named = |n: &str| find_bone(&names, n);
     let groups: Vec<Option<usize>> = list.iter().map(|(n, _, _)| named(n)).collect();
     // Each bone's group: its own, or its nearest ancestor's.
     let of: Vec<Option<usize>> = (0..c.bones.len()).map(|mut b| loop {
@@ -216,7 +218,8 @@ pub(crate) fn shapes_for(c: &VChar, list: &[(&str, Kind, f32)]) -> Vec<BodyShape
         let Some(g) = of.get(*j as usize).copied().flatten() else { continue };
         // A limb's own skin only (an upper arm's, not its forearm's and
         // hand's): bones named as its bone is, up to the first '.'.
-        if list[g].1 == Kind::Along && !c.bones[*j as usize].name.starts_with(list[g].0.split('.').next().unwrap_or("")) { continue; }
+        let limb = groups[g].map_or("", |b| c.bones[b].name.split('.').next().unwrap_or(""));
+        if list[g].1 == Kind::Along && !c.bones[*j as usize].name.starts_with(limb) { continue; }
         pts[g].push(Vec3::from(c.positions[v]));
     }
     let joint = |n: &str| named(n).map(|b| Vec3::new(c.bones[b].rest[12], c.bones[b].rest[13], c.bones[b].rest[14]));
@@ -279,7 +282,8 @@ impl MeshPt {
 /// each cell's middle, with the cell's mean normal. The head keeps its own
 /// shape (its scalp hair grows from under it).
 pub fn mesh_points(c: &VChar, legs: bool) -> Vec<MeshPt> {
-    let named = |n: &str| c.bones.iter().position(|b| b.name == n);
+    let names: Vec<&str> = c.bones.iter().map(|b| b.name.as_str()).collect();
+    let named = |n: &str| find_bone(&names, n);
     let under = |mut b: usize, top: usize| loop {
         if b == top { break true; }
         let p = c.bones[b].parent;

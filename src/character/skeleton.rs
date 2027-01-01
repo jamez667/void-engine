@@ -8,6 +8,30 @@ use glam::{Mat4, Quat, Vec3};
 
 use super::format::{Clip, VChar};
 
+/// Genesis 9's (Daz's) name for a bone the engine looks up by its MHX
+/// (MakeHuman) name: `spine` → `spine1`, `foot.L` → `l_foot`,
+/// `thigh.bend.R` → `r_thigh`. `None` where Genesis 9 calls it the same.
+pub fn g9_name(mhx: &str) -> Option<String> {
+    let (base, side) = match mhx.strip_suffix(".L").or_else(|| mhx.strip_suffix(".R")) {
+        Some(b) => (b, if mhx.ends_with(".L") { "l_" } else { "r_" }),
+        None => (mhx, ""),
+    };
+    let base = base.strip_suffix(".bend").unwrap_or(base);
+    let g9 = match base {
+        "spine" => "spine1", "spine-1" => "spine2", "chest" => "spine3", "chest-1" => "spine4",
+        "neck" => "neck1", "neck-1" => "neck2", "clavicle" => "shoulder", "upper_arm" => "upperarm",
+        _ if side.is_empty() => return None,
+        b => b,
+    };
+    Some(format!("{side}{g9}"))
+}
+
+/// `name`'s index in `names`, or its [`g9_name`]'s: one lookup for either rig.
+pub fn find_bone<S: AsRef<str>>(names: &[S], name: &str) -> Option<usize> {
+    let at = |n: &str| names.iter().position(|b| b.as_ref() == n);
+    at(name).or_else(|| at(&g9_name(name)?))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Xf {
     pub t: Vec3,
@@ -47,7 +71,8 @@ impl Skeleton {
             rest_local,
         }
     }
-    pub fn find(&self, name: &str) -> Option<usize> { self.names.iter().position(|n| n == name) }
+    /// A bone by name, or by its Genesis 9 name ([`find_bone`]).
+    pub fn find(&self, name: &str) -> Option<usize> { find_bone(&self.names, name) }
     pub fn len(&self) -> usize { self.names.len() }
     pub fn is_empty(&self) -> bool { self.names.is_empty() }
     /// `root` and every bone descended from it (any depth), root first —
@@ -224,6 +249,17 @@ impl Spring {
 mod tests {
     use super::*;
     use crate::character::format::Bone;
+
+    #[test]
+    fn finds_genesis9_names() {
+        assert_eq!(g9_name("thigh.bend.R").as_deref(), Some("r_thigh"));
+        assert_eq!(g9_name("chest-1").as_deref(), Some("spine4"));
+        assert_eq!(g9_name("head"), None);
+        let g9 = ["hip", "spine1", "l_foot", "l_upperarm"];
+        assert_eq!(find_bone(&g9, "foot.L"), Some(2));
+        assert_eq!(find_bone(&g9, "upper_arm.bend.L"), Some(3));
+        assert_eq!(find_bone(&["spine", "spine1"], "spine"), Some(0));
+    }
 
     fn chain() -> VChar {
         let m = |t: Vec3| Mat4::from_translation(t).to_cols_array();
