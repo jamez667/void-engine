@@ -25,6 +25,9 @@ struct Scene {
     // Soft flesh swinging on its springs, two each: xyz centre (world), w
     // radius; xyz how far it's swung.
     jiggles: array<vec4<f32>, 8>,
+    // Her arms, for her breasts to flatten round (see ARMS): two each, xyz one end, w radius;
+    // xyz the other end. Then x, y the breasts' two bones (their skin is what moves; 65535 none).
+    arms: array<vec4<f32>, 13>,
 };
 
 struct Light {
@@ -114,6 +117,17 @@ const DENT_REACH: f32 = 0.05;
 const DENTS: i32 = 16;
 const JIGGLES: i32 = 4;
 const LITE: bool = false;
+// Her arm capsules (CharacterGpu::set_arms): her breasts' flesh under one moves in along its
+// normal until the arm lies on it, so an arm across her chest presses them flat rather than
+// passing through. Full under the arm's middle, easing off over ARM_WIDE arm radii to the
+// side (no step at its edge; the same for her top as her skin, so it stays over it); arms
+// more than ARM_REACH beyond the flesh are on her far side. Her skin keeps ARM_CLOTH further
+// from the arm than her top does, so it stays under it; no more than ARM_MAX in.
+const ARMS: i32 = 6;
+const ARM_WIDE: f32 = 1.4;
+const ARM_REACH: f32 = 0.06;
+const ARM_CLOTH: f32 = 0.004;
+const ARM_MAX: f32 = 0.08;
 // Pressed-in flesh goes somewhere: it rises in a ring around the press (at
 // SQUISH_AT widths out, peak SQUISH of the sink) and is pushed aside under it
 // (SPREAD of the sink), about the volume pressed in.
@@ -223,6 +237,7 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
         }
     }
     world += bulge - dent;
+    world -= n * arm_press(v, world, n, rigid);
     var o: VOut;
     o.clip = cam.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
@@ -232,6 +247,35 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
     o.part = 0xffffffffu;
     if (vi * 3u + 2u < arrayLength(&hair_bind) && unpack4x8unorm(hair_bind[vi * 3u + 2u]).x > 0.0) { o.part = hair_bind[vi * 3u] & 0xffffu; }
     return o;
+}
+
+// How far in (along her normal `n`) her breasts' flesh at `world` moves to clear her arms
+// (see ARMS): to sit an arm's radius behind each arm's axis, the deepest press winning, by
+// how much of it the breasts' bones carry.
+fn arm_press(v: VIn, world: vec3<f32>, n: vec3<f32>, rigid: u32) -> f32 {
+    let pec = vec2<u32>(scene.arms[ARMS * 2].xy);
+    var w = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let j = v.joints[k];
+        if (j == pec.x || j == pec.y) { w += v.weights[k]; }
+    }
+    if (w <= 0.0 || rigid != 0u) { return 0.0; }
+    let gap = select(0.0, ARM_CLOTH, (mat.flags.x & SKIN) != 0u);
+    var t = 0.0;
+    for (var k = 0; k < ARMS; k++) {
+        let a = scene.arms[k * 2];
+        if (a.w <= 0.0) { continue; }
+        let r = a.w + gap;
+        // The nearest point on the arm's axis: how far it is out along her normal (h), and
+        // to the side (l). The flesh has to sit r behind it.
+        let ax = scene.arms[k * 2 + 1].xyz - a.xyz;
+        let c = a.xyz + ax * clamp(dot(world - a.xyz, ax) / max(dot(ax, ax), 1e-8), 0.0, 1.0);
+        let h = dot(c - world, n);
+        if (h < -(r + ARM_REACH)) { continue; }
+        let l = length((c - world) - n * h) / (r * ARM_WIDE);
+        t = max(t, (r - h) * exp(-l * l));
+    }
+    return min(t, ARM_MAX) * smoothstep(0.0, 0.5, w);
 }
 
 // Into the shadow map: skinned and swung, no dents.

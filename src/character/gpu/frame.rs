@@ -1,13 +1,13 @@
 //! Per-frame state pushed to the GPU: skin matrices, the scene/camera
 //! uniforms, lights and shadow matrix, and the slower-changing material
-//! knobs (iris tint, thin-wall hair, roughness, dents, jiggles).
+//! knobs (iris tint, thin-wall hair, roughness, dents, jiggles, arms).
 
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::character::format::MAT_EYE;
 
 use super::{
-    CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
+    ARMS, CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
 };
 
 impl CharacterGpu {
@@ -131,6 +131,20 @@ impl CharacterGpu {
             o[1] = v.extend(0.0).to_array();
         }
         queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48) as u64, bytemuck::cast_slice(&d));
+    }
+
+    /// Her arms as world-space capsules (each end and the radius, metres), the first [`ARMS`],
+    /// and the bones carrying her breasts: their skin inside an arm moves in to its body side
+    /// (an arm across her chest presses them flat). Kept until set again; none to stop.
+    pub fn set_arms(&self, queue: &wgpu::Queue, caps: &[(Vec3, Vec3, f32)], breasts: [Option<usize>; 2]) {
+        let mut d = [[0.0f32; 4]; ARMS * 2 + 1];
+        for (o, (a, b, r)) in d.chunks_mut(2).zip(caps.iter().take(ARMS)) {
+            o[0] = a.extend(r.max(0.0)).to_array();
+            o[1] = b.extend(0.0).to_array();
+        }
+        let bone = |b: Option<usize>| b.map_or(65535.0, |b| b as f32);
+        d[ARMS * 2] = [bone(breasts[0]), bone(breasts[1]), 0.0, 0.0];
+        queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48 + JIGGLES * 32) as u64, bytemuck::cast_slice(&d));
     }
 
     /// This frame's point lights (the first [`MAX_LIGHTS`]) and the shadow
