@@ -100,8 +100,9 @@ pub struct CharacterGpuOpts {
     /// coverage needs every card's partial coverage. Defaults to `false`.
     pub cutout_prepass: bool,
     /// A cheaper shader for a small GPU (the Pi's V3D, where this halved
-    /// the frame), for a view where nothing touches her: no fingertip dents
-    /// or soft-flesh jiggle (their per-vertex loops), and no normal map,
+    /// the frame), for a view where nothing touches her and her arms stay
+    /// put: no fingertip dents, soft-flesh jiggle or arm press (their
+    /// per-vertex loops), and no normal map,
     /// roughness map or room point lights. Defaults to `false`.
     pub lite: bool,
 }
@@ -380,7 +381,7 @@ impl CharacterGpu {
         let src = include_str!("../character.wgsl");
         let src: std::borrow::Cow<str> = if !opts.lite { src.into() } else {
             src.replace("const DENTS: i32 = 16;", "const DENTS: i32 = 0;").replace("const JIGGLES: i32 = 4;", "const JIGGLES: i32 = 0;")
-                .replace("const LITE: bool = false;", "const LITE: bool = true;").into()
+                .replace("const ARMS: i32 = 6;", "const ARMS: i32 = 0;").replace("const LITE: bool = false;", "const LITE: bool = true;").into()
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(src) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char"), bind_group_layouts: &[&frame_layout, &mat_layout], push_constant_ranges: &[] });
@@ -518,7 +519,7 @@ impl CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
             mat_colors: c.materials.iter().map(|m| m.color).collect(),
             mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false, debug_view: 0,
-            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, cutout_prepass, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, cutout_prepass, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, flesh: None, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 }
@@ -653,7 +654,7 @@ mod tests {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
         let src = include_str!("../character.wgsl");
-        for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
+        for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const ARMS: i32 = 6;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
         let gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite: true });
         assert!(gpu.cutout_prepass.is_some());
     }

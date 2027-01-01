@@ -4,7 +4,7 @@
 
 use crate::character::format::{MAT_CUTOUT, MAT_DOUBLE_SIDED};
 
-use super::{CharacterGpu, CAM_STRIDE, DEPTH_FORMAT, MORPH_STRIDE};
+use super::{CharacterGpu, SceneU, CAM_STRIDE, DEPTH_FORMAT, FLESH_AT, MAX_SPOTS, MORPH_STRIDE};
 
 impl CharacterGpu {
     /// Begin this frame's shadow pass (cleared): draw her into it with
@@ -59,6 +59,11 @@ impl CharacterGpu {
         self.encode_deltas(queue, enc, weights);
         self.hair.encode(queue, enc, self.hair_dt);
         if let Some(cloth) = &self.cloth { cloth.encode(queue, enc, self.hair_dt, &self.hidden); }
+        if let Some(flesh) = &self.flesh {
+            flesh.encode(queue, enc, self.hair_dt);
+            let at = (std::mem::size_of::<SceneU>() + FLESH_AT + MAX_SPOTS * 48) as u64;
+            enc.copy_buffer_to_buffer(&flesh.out, 0, &self.scene, at, flesh.out.size());
+        }
     }
 
     fn encode_deltas(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, weights: &[f32]) {

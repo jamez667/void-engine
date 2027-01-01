@@ -7,6 +7,7 @@
 
 use super::format::Submesh;
 use super::cloth_sim::ClothSim;
+use super::flesh_sim::{FleshSim, MAX_SPOTS, PER_SPOT};
 use super::hair_sim::HairSim;
 
 mod draw;
@@ -36,7 +37,11 @@ pub const JIGGLES: usize = 4;
 /// Her arm capsules, after the jiggles (see [`CharacterGpu::set_arms`]): upper arm, forearm
 /// and palm a side.
 pub const ARMS: usize = 6;
-const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
+/// Then the soft flesh's blocks (see [`CharacterGpu::add_flesh`]): each
+/// spot's box (a vec4), its limb bones (two, a bit a bone), then every node's displacement (a vec4).
+const FLESH_AT: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
+const FLESH_SIZE: usize = (MAX_SPOTS * 3 + MAX_SPOTS * PER_SPOT) * 16;
+const DENTS_SIZE: usize = FLESH_AT + FLESH_SIZE;
 
 /// Texels per side of the display LUT ([`CharacterGpu::set_display_lut`]).
 pub const LUT_SIZE: u32 = 33;
@@ -168,6 +173,8 @@ pub struct CharacterGpu {
     pub hair: HairSim,
     /// Her cloth's (`None`: no cloth, or `CharacterGpuOpts::cloth` unset), after the hair.
     pub cloth: Option<ClothSim>,
+    /// Her soft flesh's ([`CharacterGpu::add_flesh`]; `None` until added), after the cloth.
+    pub flesh: Option<FleshSim>,
     /// Seconds per frame for the hair and cloth (offline renders); `None` for the wall clock.
     pub hair_dt: Option<f32>,
     pos_bytes: u64,

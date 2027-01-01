@@ -6,8 +6,11 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::character::format::MAT_EYE;
 
+use crate::character::flesh_sim::{FleshSim, FleshSpot, MAX_SPOTS};
+use crate::character::format::VChar;
+
 use super::{
-    ARMS, CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
+    FLESH_AT, ARMS, CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
 };
 
 impl CharacterGpu {
@@ -149,6 +152,26 @@ impl CharacterGpu {
         d[ARMS * 2 + 1] = chest.extend(0.0).to_array();
         for (o, (c, reach)) in d[ARMS * 2 + 2..].iter_mut().zip(breasts) { *o = c.extend(reach.max(0.0)).to_array(); }
         queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48 + JIGGLES * 32) as u64, bytemuck::cast_slice(&d));
+    }
+
+    /// Give her soft flesh (docs/specs/04-flesh.md): `spots` (the first
+    /// [`MAX_SPOTS`]: her breasts, her bottom) swing as elastic blocks and give
+    /// way to [`FleshSim::set_colliders`]'s, every layer on them moved alike,
+    /// stepped in [`CharacterGpu::encode_morphs`]. `false` (and no flesh) if a
+    /// spot's bone isn't in `c` or `c` has no skin; replaces any flesh before.
+    pub fn add_flesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, c: &VChar, spots: &[FleshSpot]) -> bool {
+        let Some(b) = crate::character::flesh_sim::build(c, spots) else { self.flesh = None; return false };
+        let mut boxes = [[0.0f32; 4]; MAX_SPOTS];
+        for (o, bx) in boxes.iter_mut().zip(&b.boxes) { *o = *bx; }
+        let mut limbs = [[0u32; 8]; MAX_SPOTS];
+        for (o, l) in limbs.iter_mut().zip(&b.limbs) { *o = *l; }
+        let at = (std::mem::size_of::<SceneU>() + FLESH_AT) as u64;
+        queue.write_buffer(&self.scene, at, bytemuck::cast_slice(&boxes));
+        queue.write_buffer(&self.scene, at + (MAX_SPOTS * 16) as u64, bytemuck::cast_slice(&limbs));
+        let sim = FleshSim::new(device, b, spots, &self.scene, &self.bones);
+        self.gpu_bytes += sim.bytes;
+        self.flesh = Some(sim);
+        true
     }
 
     /// This frame's point lights (the first [`MAX_LIGHTS`]) and the shadow

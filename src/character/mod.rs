@@ -5,6 +5,7 @@
 #[cfg(feature = "character-pack")]
 pub mod build;
 pub mod cloth_sim;
+pub mod flesh_sim;
 pub mod clip;
 mod clips;
 pub mod format;
