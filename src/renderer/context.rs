@@ -237,7 +237,7 @@ fn chosen_adapter(instance: &wgpu::Instance, backends: wgpu::Backends, surface: 
     let names: Vec<String> = adapters.iter().map(|a| a.get_info().name).collect();
     let found = adapters
         .into_iter()
-        .find(|a| a.get_info().name.to_lowercase().ends_with(&want) && surface.map_or(true, |s| a.is_surface_supported(s)));
+        .find(|a| a.get_info().name.to_lowercase().ends_with(&want) && surface.is_none_or(|s| a.is_surface_supported(s)));
     match &found {
         Some(a) => log::info!("VOID_GPU: using {:?} ({:?})", a.get_info().name, a.get_info().backend),
         None => log::warn!("VOID_GPU={want:?} matches none of {names:?}"),
