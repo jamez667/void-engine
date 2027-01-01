@@ -9,7 +9,7 @@ use crate::character::hair_sim::{self, HairSim};
 use crate::character::swing::{self, Swing, MAX_PARTICLES};
 
 use super::{
-    CamU, CharacterGpu, LightsU, MatU, SceneU, SURF_STOCK, CAM_STRIDE, DENTS_SIZE, DEPTH_FORMAT, LUT_SIZE, MAX_VIEWS, MORPH_STRIDE, SHADOW_SIZE,
+    CamU, CharacterGpu, LightsU, MatU, SceneU, SURF_STOCK, CAM_STRIDE, DENTS_SIZE, DEPTH_FORMAT, FLESH_SIZE, LUT_SIZE, MAX_VIEWS, MORPH_STRIDE, SHADOW_SIZE,
 };
 
 fn tex_format(f: TexFormat) -> wgpu::TextureFormat {
@@ -100,8 +100,9 @@ pub struct CharacterGpuOpts {
     /// coverage needs every card's partial coverage. Defaults to `false`.
     pub cutout_prepass: bool,
     /// A cheaper shader for a small GPU (the Pi's V3D, where this halved
-    /// the frame), for a view where nothing touches her: no fingertip dents
-    /// or soft-flesh jiggle (their per-vertex loops), and no normal map,
+    /// the frame), for a view where nothing touches her and her arms stay
+    /// put: no fingertip dents, soft-flesh jiggle or arm press (their
+    /// per-vertex loops), and no normal map,
     /// roughness map or room point lights. Defaults to `false`.
     pub lite: bool,
     /// Drawn as cut paper: flat colours in a few shades, and the frame's alpha is how near each
@@ -172,6 +173,8 @@ impl CharacterGpu {
         let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char bones"), size: bones_size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char cam"), size: CAM_STRIDE * MAX_VIEWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scene = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char scene"), size: (std::mem::size_of::<SceneU>() + DENTS_SIZE) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let flesh_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char flesh"), size: FLESH_SIZE as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        gpu_bytes += FLESH_SIZE as u64;
         let lights = device.create_buffer(&wgpu::BufferDescriptor { label: Some("char lights"), size: std::mem::size_of::<LightsU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // No live shadow map when `opts.shadows` is off: a 1x1 texture, cleared once below to the
         // far plane so every comparison-sampler tap reads "no occluder" (fully lit), instead of
@@ -291,6 +294,7 @@ impl CharacterGpu {
                 wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         // The shadow pass can't bind the map it's drawing into.
@@ -303,6 +307,7 @@ impl CharacterGpu {
                 // The hair sim's swing, for the shadow passes.
                 wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -313,6 +318,7 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: swing.bind.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: swing.disp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: flesh_buf.as_entire_binding() },
             ],
         });
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -337,6 +343,7 @@ impl CharacterGpu {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut_smp) },
                 wgpu::BindGroupEntry { binding: 8, resource: swing.bind.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: swing.disp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: flesh_buf.as_entire_binding() },
             ],
         });
         let (mut mats, mat_bufs): (Vec<(wgpu::BindGroup, u32)>, Vec<_>) = c.materials.iter().map(|m| {
@@ -384,7 +391,7 @@ impl CharacterGpu {
         let src = include_str!("../character.wgsl");
         let src: std::borrow::Cow<str> = if !opts.lite { src.into() } else {
             src.replace("const DENTS: i32 = 16;", "const DENTS: i32 = 0;").replace("const JIGGLES: i32 = 4;", "const JIGGLES: i32 = 0;")
-                .replace("const LITE: bool = false;", "const LITE: bool = true;").into()
+                .replace("const ARMS: i32 = 6;", "const ARMS: i32 = 0;").replace("const LITE: bool = false;", "const LITE: bool = true;").into()
         };
         let src = if opts.paper { src.replace("const PAPER: bool = false;", "const PAPER: bool = true;").into() } else { src };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(src) });
@@ -520,10 +527,10 @@ impl CharacterGpu {
         }));
 
         CharacterGpu {
-            pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
+            pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, flesh_buf, frame_bg, mats, mat_bufs, plain,
             mat_colors: c.materials.iter().map(|m| m.color).collect(),
             mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false, debug_view: 0,
-            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, cutout_prepass, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, cutout_prepass, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, flesh: None, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 }
@@ -658,7 +665,7 @@ mod tests {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
         let src = include_str!("../character.wgsl");
-        for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
+        for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const ARMS: i32 = 6;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
         let gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite: true, paper: false });
         assert!(gpu.cutout_prepass.is_some());
     }

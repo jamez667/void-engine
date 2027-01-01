@@ -7,6 +7,7 @@
 
 use super::format::Submesh;
 use super::cloth_sim::ClothSim;
+use super::flesh_sim::{FleshSim, MAX_SPOTS, PER_SPOT};
 use super::hair_sim::HairSim;
 
 mod draw;
@@ -37,6 +38,10 @@ pub const JIGGLES: usize = 4;
 /// and palm a side.
 pub const ARMS: usize = 6;
 const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
+/// The soft flesh's blocks (see [`CharacterGpu::add_flesh`]), a storage buffer of their own (too
+/// big for a downlevel GPU's 16 KiB uniforms): each spot's box (a vec4), its limb bones (two, a
+/// bit a bone), then every node's displacement (a vec4).
+const FLESH_SIZE: usize = (MAX_SPOTS * 3 + MAX_SPOTS * PER_SPOT) * 16;
 
 /// Texels per side of the display LUT ([`CharacterGpu::set_display_lut`]).
 pub const LUT_SIZE: u32 = 33;
@@ -98,6 +103,8 @@ pub struct CharacterGpu {
     bones: wgpu::Buffer,
     cam: wgpu::Buffer,
     scene: wgpu::Buffer,
+    /// The soft flesh's blocks, as the vertex shader reads them (`FLESH_SIZE`).
+    flesh_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mats: Vec<(wgpu::BindGroup, u32)>,
     /// Each material's uniform (`MatU`), for [`CharacterGpu::set_iris`] and
@@ -168,6 +175,8 @@ pub struct CharacterGpu {
     pub hair: HairSim,
     /// Her cloth's (`None`: no cloth, or `CharacterGpuOpts::cloth` unset), after the hair.
     pub cloth: Option<ClothSim>,
+    /// Her soft flesh's ([`CharacterGpu::add_flesh`]; `None` until added), after the cloth.
+    pub flesh: Option<FleshSim>,
     /// Seconds per frame for the hair and cloth (offline renders); `None` for the wall clock.
     pub hair_dt: Option<f32>,
     pos_bytes: u64,

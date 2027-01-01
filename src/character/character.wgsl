@@ -31,6 +31,17 @@ struct Scene {
     arms: array<vec4<f32>, 16>,
 };
 
+// Soft flesh (flesh_sim, fleshed), a storage buffer of its own (too big for a
+// downlevel GPU's uniforms): each spot's box, xyz its corner (bind space), w
+// node spacing (0: no spot); the bones whose flesh takes none of it, two each
+// (a bit a bone, the first 256). Then every node's displacement (world),
+// FLESH_NODES a spot.
+struct Flesh {
+    spots: array<vec4<f32>, 8>,
+    limbs: array<vec4<u32>, 16>,
+    nodes: array<vec4<f32>>,
+};
+
 struct Light {
     pos_r: vec4<f32>,      // xyz world, w radius
     col: vec4<f32>,
@@ -62,6 +73,45 @@ struct Material {
 // u16 pairs, weights unorm8x4; zero off the hair); each particle's offset.
 @group(0) @binding(8) var<storage, read> hair_bind: array<u32>;
 @group(0) @binding(9) var<storage, read> hair_disp: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> flesh: Flesh;
+
+const FLESH_N: u32 = 6u;
+const FLESH_NODES: u32 = 216u;
+
+// How far her soft flesh has moved the point at bind position `p` (world):
+// each spot whose box holds it, its nodes' displacements blended there. The
+// same for every layer at the same place, so none passes through another.
+// None on the flesh of the bones a spot leaves out (an arm lying on her).
+fn fleshed(p: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var s = 0u; s < 8u; s++) {
+        let b = flesh.spots[s];
+        if (b.w <= 0.0) { continue; }
+        let q = (p - b.xyz) / b.w;
+        let top = f32(FLESH_N - 1u);
+        if (any(q <= vec3<f32>(0.0)) || any(q >= vec3<f32>(top))) { continue; }
+        var limb = 0.0;
+        for (var k = 0; k < 4; k++) {
+            let j = joints[k];
+            if (j < 256u && ((flesh.limbs[s * 2u + j / 128u][(j / 32u) % 4u] >> (j % 32u)) & 1u) == 1u) { limb += weights[k]; }
+        }
+        let keep = 1.0 - smoothstep(0.0, 0.5, limb);
+        if (keep <= 0.0) { continue; }
+        let c = min(floor(q), vec3<f32>(top - 1.0));
+        let f = q - c;
+        let base = s * FLESH_NODES + u32(c.x) + u32(c.y) * FLESH_N + u32(c.z) * FLESH_N * FLESH_N;
+        var d = vec3<f32>(0.0);
+        for (var corner = 0u; corner < 8u; corner++) {
+            let o = vec3<u32>(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+            let w = select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u) * select(1.0 - f.z, f.z, o.z == 1u);
+            d += flesh.nodes[base + o.x + o.y * FLESH_N + o.z * FLESH_N * FLESH_N].xyz * w;
+        }
+        // Faded out towards the box's faces (flesh.wgsl's window).
+        let e = smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), q) * smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(top) - q);
+        sum += d * keep * e.x * e.y * e.z;
+    }
+    return sum;
+}
 
 // Where vertex `vi` is swung to, world space, off where its skin carries it:
 // its particles' offsets, blended by its weights (none off the hair).
@@ -113,8 +163,8 @@ const DENT_R: f32 = 0.03;
 // Layers further than this from a finger's centre (along her normal) are
 // out of reach: the far side of a limb, not a sleeve over the near side.
 const DENT_REACH: f32 = 0.05;
-// CharacterGpuOpts::lite sets both to 0 and LITE to true, by editing this source: keep these
-// lines as they are.
+// CharacterGpuOpts::lite sets both and ARMS to 0 and LITE to true, by editing this source: keep
+// these lines as they are.
 const DENTS: i32 = 16;
 const JIGGLES: i32 = 4;
 const LITE: bool = false;
@@ -197,6 +247,8 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
     let n = swung_normal(vi, (m * vec4<f32>(oct_decode(v.nrm), 0.0)).xyz);
     let swing = swung(vi);
     world += swing;
+    // Moved with her soft flesh (not what's rigid: eyes, teeth).
+    if (rigid == 0u) { world += fleshed(v.pos, v.joints, v.weights); }
     // Pressed in by fingertips: wherever a finger reaches below this layer,
     // the layer moves in (along her body's normal there, the same for every
     // vertex so hard edges stay joined) to meet it: skin a little, a loose
@@ -243,7 +295,7 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
         }
     }
     world += bulge - dent;
-    world += arm_press(v, world, rigid);
+    if (ARMS > 0) { world += arm_press(v, world, rigid); }
     var o: VOut;
     o.clip = cam.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
@@ -299,12 +351,12 @@ fn arm_press(v: VIn, world: vec3<f32>, rigid: u32) -> vec3<f32> {
     return push * w;
 }
 
-// Into the shadow map: skinned and swung, no dents.
+// Into the shadow map: skinned, swung and fleshed, no dents.
 @vertex
 fn vs_shadow(v: VIn, @builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let skin = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y
              + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
-    return lights.shadow * vec4<f32>((scene.model * skin * vec4<f32>(v.pos, 1.0)).xyz + swung(vi), 1.0);
+    return lights.shadow * vec4<f32>((scene.model * skin * vec4<f32>(v.pos, 1.0)).xyz + swung(vi) + fleshed(v.pos, v.joints, v.weights), 1.0);
 }
 
 // Cutouts (her hair) into the shadow map: swung by the hair sim as vs_main
