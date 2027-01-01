@@ -36,7 +36,7 @@ pub const JIGGLES: usize = 4;
 /// Her arm capsules, after the jiggles (see [`CharacterGpu::set_arms`]): upper arm, forearm
 /// and palm a side.
 pub const ARMS: usize = 6;
-const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 1) * 16;
+const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
 
 /// Texels per side of the display LUT ([`CharacterGpu::set_display_lut`]).
 pub const LUT_SIZE: u32 = 33;

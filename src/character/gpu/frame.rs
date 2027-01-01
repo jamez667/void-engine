@@ -133,17 +133,21 @@ impl CharacterGpu {
         queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48) as u64, bytemuck::cast_slice(&d));
     }
 
-    /// Her arms as world-space capsules (each end and the radius, metres), the first [`ARMS`],
-    /// and the bones carrying her breasts: their skin inside an arm moves in to its body side
-    /// (an arm across her chest presses them flat). Kept until set again; none to stop.
-    pub fn set_arms(&self, queue: &wgpu::Queue, caps: &[(Vec3, Vec3, f32)], breasts: [Option<usize>; 2]) {
-        let mut d = [[0.0f32; 4]; ARMS * 2 + 1];
+    /// Her arms as world-space capsules (each end and the radius, metres), the first [`ARMS`]:
+    /// her breasts' flesh under one moves in toward `chest` (world) until the arm lies on it, an
+    /// arm across her chest pressing them flat. Only near `breasts` (each middle and reach,
+    /// world; reach 0 for none), and never her arms' own flesh (`limbs`: the bones of each arm,
+    /// a run of indices). Kept until set again; no capsules to stop.
+    pub fn set_arms(&self, queue: &wgpu::Queue, caps: &[(Vec3, Vec3, f32)], limbs: [std::ops::RangeInclusive<usize>; 2], chest: Vec3, breasts: [(Vec3, f32); 2]) {
+        let mut d = [[0.0f32; 4]; ARMS * 2 + 4];
         for (o, (a, b, r)) in d.chunks_mut(2).zip(caps.iter().take(ARMS)) {
             o[0] = a.extend(r.max(0.0)).to_array();
             o[1] = b.extend(0.0).to_array();
         }
-        let bone = |b: Option<usize>| b.map_or(65535.0, |b| b as f32);
-        d[ARMS * 2] = [bone(breasts[0]), bone(breasts[1]), 0.0, 0.0];
+        let [l, r] = limbs;
+        d[ARMS * 2] = [*l.start() as f32, *l.end() as f32, *r.start() as f32, *r.end() as f32];
+        d[ARMS * 2 + 1] = chest.extend(0.0).to_array();
+        for (o, (c, reach)) in d[ARMS * 2 + 2..].iter_mut().zip(breasts) { *o = c.extend(reach.max(0.0)).to_array(); }
         queue.write_buffer(&self.scene, (std::mem::size_of::<SceneU>() + DENTS * 48 + JIGGLES * 32) as u64, bytemuck::cast_slice(&d));
     }
 
