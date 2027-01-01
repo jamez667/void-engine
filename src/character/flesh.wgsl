@@ -41,7 +41,7 @@ struct U {
     unframe: mat4x4<f32>,  // and back
     info: vec4<u32>,       // substeps, reset, capsules, boxes
     t: vec4<f32>,          // x seconds a substep
-    spots: array<Spot, 6>,
+    spots: array<Spot, 8>,
     caps: array<vec4<f32>, 32>,   // each: a.xyz r, b.xyz (stable frame)
     boxes: array<vec4<f32>, 16>,  // each: three half axes, then the centre
 };

@@ -25,7 +25,7 @@ With the sim off, every vertex is where skinning puts it.
 
 - One lattice per spot, in the spot's bone's bind space: a box centred on the
   spot's middle, `SIZE` (3.2) × reach on a side, `NODES` (6) nodes a side.
-  That is 216 nodes a spot (one workgroup), `MAX_SPOTS` (6) spots at most.
+  That is 216 nodes a spot (one workgroup), `MAX_SPOTS` (8) spots at most.
 - The field fades to zero over the box's outer node spacing (a smoothstep
   window, the same in the sim and the vertex shader), so the box blends into
   plain skinning with no seam.
@@ -96,9 +96,11 @@ flesh firmer. `set_off(true)` zeroes every block's swing, push and droop.
 `fleshed(v.pos)` in `vs_main`, after the cloth swing and before dents: for
 each spot whose box holds `v.pos` (bind space, morphed), it trilinearly
 blends the nodes' displacements and adds them. Vertices mostly weighted to
-that spot's limb bones are skipped. The sim's output is copied each frame
-into the scene buffer after the spots' boxes and limb masks
-(`FLESH_AT`). Rigid materials skip it.
+that spot's limb bones are skipped. The spots' boxes, limb masks and nodes
+live in a storage buffer of their own (binding 10), not the scene uniform:
+8 spots' nodes are 27 KiB, over a downlevel GPU's 16 KiB uniforms (the Pi).
+The sim's output is copied into it each frame after the boxes and limb masks.
+Rigid materials skip it.
 
 ## Tests
 

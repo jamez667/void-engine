@@ -10,7 +10,7 @@ use crate::character::flesh_sim::{FleshSim, FleshSpot, MAX_SPOTS};
 use crate::character::format::VChar;
 
 use super::{
-    FLESH_AT, ARMS, CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
+    ARMS, CamU, CharacterGpu, Dent, Lighting, LightsU, MatU, PointLight, SceneU, CAM_STRIDE, DENTS, JIGGLES, LUT_SIZE, MAX_LIGHTS, MAX_VIEWS,
 };
 
 impl CharacterGpu {
@@ -165,9 +165,8 @@ impl CharacterGpu {
         for (o, bx) in boxes.iter_mut().zip(&b.boxes) { *o = *bx; }
         let mut limbs = [[0u32; 8]; MAX_SPOTS];
         for (o, l) in limbs.iter_mut().zip(&b.limbs) { *o = *l; }
-        let at = (std::mem::size_of::<SceneU>() + FLESH_AT) as u64;
-        queue.write_buffer(&self.scene, at, bytemuck::cast_slice(&boxes));
-        queue.write_buffer(&self.scene, at + (MAX_SPOTS * 16) as u64, bytemuck::cast_slice(&limbs));
+        queue.write_buffer(&self.flesh_buf, 0, bytemuck::cast_slice(&boxes));
+        queue.write_buffer(&self.flesh_buf, (MAX_SPOTS * 16) as u64, bytemuck::cast_slice(&limbs));
         let sim = FleshSim::new(device, b, spots, &self.scene, &self.bones);
         self.gpu_bytes += sim.bytes;
         self.flesh = Some(sim);

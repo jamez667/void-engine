@@ -23,7 +23,7 @@ pub const NODES: usize = 6;
 /// Nodes in a block.
 pub const PER_SPOT: usize = NODES * NODES * NODES;
 /// Blocks at most.
-pub const MAX_SPOTS: usize = 6;
+pub const MAX_SPOTS: usize = 8;
 /// Skin samples a block collides by, at most.
 pub const MAX_SAMPLES: usize = 1024;
 /// Bones a spot can leave out (`FleshSpot::limbs`), counted from the first.

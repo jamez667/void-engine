@@ -29,13 +29,17 @@ struct Scene {
     // xyz the other end. Then her arms' bones (first, last: left xy, right zw), which don't move;
     // her chest's middle (xyz), which her breasts press toward; each breast's middle, w its reach.
     arms: array<vec4<f32>, 16>,
-    // Soft flesh (flesh_sim, fleshed): each spot's box, xyz its corner (bind
-    // space), w node spacing (0: no spot); the bones whose flesh takes none of
-    // it, two each (a bit a bone, the first 256). Then every node's
-    // displacement (world), FLESH_NODES a spot.
-    flesh_spots: array<vec4<f32>, 6>,
-    flesh_limbs: array<vec4<u32>, 12>,
-    flesh: array<vec4<f32>, 1296>,
+};
+
+// Soft flesh (flesh_sim, fleshed), a storage buffer of its own (too big for a
+// downlevel GPU's uniforms): each spot's box, xyz its corner (bind space), w
+// node spacing (0: no spot); the bones whose flesh takes none of it, two each
+// (a bit a bone, the first 256). Then every node's displacement (world),
+// FLESH_NODES a spot.
+struct Flesh {
+    spots: array<vec4<f32>, 8>,
+    limbs: array<vec4<u32>, 16>,
+    nodes: array<vec4<f32>>,
 };
 
 struct Light {
@@ -69,6 +73,7 @@ struct Material {
 // u16 pairs, weights unorm8x4; zero off the hair); each particle's offset.
 @group(0) @binding(8) var<storage, read> hair_bind: array<u32>;
 @group(0) @binding(9) var<storage, read> hair_disp: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> flesh: Flesh;
 
 const FLESH_N: u32 = 6u;
 const FLESH_NODES: u32 = 216u;
@@ -79,8 +84,8 @@ const FLESH_NODES: u32 = 216u;
 // None on the flesh of the bones a spot leaves out (an arm lying on her).
 fn fleshed(p: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
-    for (var s = 0u; s < 6u; s++) {
-        let b = scene.flesh_spots[s];
+    for (var s = 0u; s < 8u; s++) {
+        let b = flesh.spots[s];
         if (b.w <= 0.0) { continue; }
         let q = (p - b.xyz) / b.w;
         let top = f32(FLESH_N - 1u);
@@ -88,7 +93,7 @@ fn fleshed(p: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
         var limb = 0.0;
         for (var k = 0; k < 4; k++) {
             let j = joints[k];
-            if (j < 256u && ((scene.flesh_limbs[s * 2u + j / 128u][(j / 32u) % 4u] >> (j % 32u)) & 1u) == 1u) { limb += weights[k]; }
+            if (j < 256u && ((flesh.limbs[s * 2u + j / 128u][(j / 32u) % 4u] >> (j % 32u)) & 1u) == 1u) { limb += weights[k]; }
         }
         let keep = 1.0 - smoothstep(0.0, 0.5, limb);
         if (keep <= 0.0) { continue; }
@@ -99,7 +104,7 @@ fn fleshed(p: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
         for (var corner = 0u; corner < 8u; corner++) {
             let o = vec3<u32>(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
             let w = select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u) * select(1.0 - f.z, f.z, o.z == 1u);
-            d += scene.flesh[base + o.x + o.y * FLESH_N + o.z * FLESH_N * FLESH_N].xyz * w;
+            d += flesh.nodes[base + o.x + o.y * FLESH_N + o.z * FLESH_N * FLESH_N].xyz * w;
         }
         // Faded out towards the box's faces (flesh.wgsl's window).
         let e = smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), q) * smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(top) - q);

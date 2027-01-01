@@ -37,11 +37,11 @@ pub const JIGGLES: usize = 4;
 /// Her arm capsules, after the jiggles (see [`CharacterGpu::set_arms`]): upper arm, forearm
 /// and palm a side.
 pub const ARMS: usize = 6;
-/// Then the soft flesh's blocks (see [`CharacterGpu::add_flesh`]): each
-/// spot's box (a vec4), its limb bones (two, a bit a bone), then every node's displacement (a vec4).
-const FLESH_AT: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
+const DENTS_SIZE: usize = DENTS * 48 + JIGGLES * 32 + (ARMS * 2 + 4) * 16;
+/// The soft flesh's blocks (see [`CharacterGpu::add_flesh`]), a storage buffer of their own (too
+/// big for a downlevel GPU's 16 KiB uniforms): each spot's box (a vec4), its limb bones (two, a
+/// bit a bone), then every node's displacement (a vec4).
 const FLESH_SIZE: usize = (MAX_SPOTS * 3 + MAX_SPOTS * PER_SPOT) * 16;
-const DENTS_SIZE: usize = FLESH_AT + FLESH_SIZE;
 
 /// Texels per side of the display LUT ([`CharacterGpu::set_display_lut`]).
 pub const LUT_SIZE: u32 = 33;
@@ -103,6 +103,8 @@ pub struct CharacterGpu {
     bones: wgpu::Buffer,
     cam: wgpu::Buffer,
     scene: wgpu::Buffer,
+    /// The soft flesh's blocks, as the vertex shader reads them (`FLESH_SIZE`).
+    flesh_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mats: Vec<(wgpu::BindGroup, u32)>,
     /// Each material's uniform (`MatU`), for [`CharacterGpu::set_iris`] and
