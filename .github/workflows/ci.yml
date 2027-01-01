@@ -139,7 +139,7 @@ jobs:
           expect 19 "3D grid tests"         --lib collision::grid3d::
           expect 44 "rigid-body tests"      --lib physics3d::
           # Every `renderer::` unit test is render3d-gated (2D has none).
-          expect 46 "renderer tests"        --lib --features render3d renderer::
+          expect 50 "renderer tests"        --lib --features render3d renderer::
           expect 18 "ui2d tests"            --lib --no-default-features --features ui2d,window ui2d::
           expect 16 "bit-packing tests"     --lib --no-default-features --features replication net::bitpack::
           # `::`-qualified: a bare `snapshot` also matches net::interp tests.

@@ -105,10 +105,14 @@ pub struct CharacterGpuOpts {
     /// per-vertex loops), and no normal map,
     /// roughness map or room point lights. Defaults to `false`.
     pub lite: bool,
+    /// Drawn as cut paper: flat colours in a few shades, and the frame's alpha is how near each
+    /// point is (the shader's `height`), not coverage, for the caller's own pass to lay shadows by.
+    /// For a 1x target. Defaults to `false`.
+    pub paper: bool,
 }
 
 impl Default for CharacterGpuOpts {
-    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true, cloth: None, cutout_prepass: false, lite: false } }
+    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true, cloth: None, cutout_prepass: false, lite: false, paper: false } }
 }
 
 impl CharacterGpu {
@@ -345,7 +349,7 @@ impl CharacterGpu {
         let (mut mats, mat_bufs): (Vec<(wgpu::BindGroup, u32)>, Vec<_>) = c.materials.iter().map(|m| {
             let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("char mat"),
-                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, 0, 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: [SURF_STOCK[0], if m.rough_tex >= 0 { 1.0 } else { 0.0 }, 0.0, 0.0] }),
+                contents: bytemuck::bytes_of(&MatU { color: m.color, flags: [m.flags, u32::from(m.name.contains("Hair")), 0, 0], iris: [0.0; 4], thin: [0.0; 4], surf: [SURF_STOCK[0], if m.rough_tex >= 0 { 1.0 } else { 0.0 }, 0.0, 0.0] }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
             let pick = |i: i32, d| if i >= 0 { &views[i as usize] } else { d };
@@ -389,6 +393,7 @@ impl CharacterGpu {
             src.replace("const DENTS: i32 = 16;", "const DENTS: i32 = 0;").replace("const JIGGLES: i32 = 4;", "const JIGGLES: i32 = 0;")
                 .replace("const ARMS: i32 = 6;", "const ARMS: i32 = 0;").replace("const LITE: bool = false;", "const LITE: bool = true;").into()
         };
+        let src = if opts.paper { src.replace("const PAPER: bool = false;", "const PAPER: bool = true;").into() } else { src };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(src) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char"), bind_group_layouts: &[&frame_layout, &mat_layout], push_constant_ranges: &[] });
         let vbufs = [
@@ -613,7 +618,7 @@ mod tests {
             // the 6-texel block minimum): 1 block * 16 bytes.
             mips: vec![vec![0; 64], vec![0; 16]],
         }]);
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false, paper: false });
     }
 
     #[test]
@@ -650,7 +655,7 @@ mod tests {
     fn character_gpu_builds_with_shadows_off() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false, paper: false });
     }
 
     /// `lite` edits the shader's source (see `new_with`): the edited shader, with `cutout_prepass`'s
@@ -661,8 +666,19 @@ mod tests {
         let c = VChar::default();
         let src = include_str!("../character.wgsl");
         for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const ARMS: i32 = 6;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
-        let gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite: true });
+        let gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite: true, paper: false });
         assert!(gpu.cutout_prepass.is_some());
+    }
+
+    /// `paper` edits the shader's source too, on its own and along with `lite`.
+    #[test]
+    fn character_gpu_builds_paper() {
+        assert!(include_str!("../character.wgsl").contains("const PAPER: bool = false;"));
+        let Some((device, queue)) = headless_device() else { return };
+        let c = VChar::default();
+        for lite in [false, true] {
+            let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite, paper: true });
+        }
     }
 
     /// The default path (`shadows: true`, same as plain `new`) still builds, so this option
@@ -680,6 +696,6 @@ mod tests {
     fn character_gpu_builds_with_sample_mask_off_at_4x_msaa() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false, paper: false });
     }
 }

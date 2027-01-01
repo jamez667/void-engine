@@ -168,6 +168,10 @@ const DENT_REACH: f32 = 0.05;
 const DENTS: i32 = 16;
 const JIGGLES: i32 = 4;
 const LITE: bool = false;
+// CharacterGpuOpts::paper sets PAPER to true the same way: she's drawn as cut paper (see `paper`).
+const PAPER: bool = false;
+// How much softer than its texture her hair's outline is cut (mip bias).
+const PAPER_BLUR: f32 = 4.0;
 // Her arm capsules (CharacterGpu::set_arms): her breasts' flesh under one moves in toward her
 // chest's middle until the arm lies on it, so an arm across her chest presses them flat rather
 // than passing through. Under the arm's round surface, easing off over ARM_WIDE arm radii to
@@ -297,7 +301,7 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
     o.world = world;
     o.normal = n;
     o.uv = v.uv;
-    o.swing = swing;
+    o.swing = select(swing, v.pos, PAPER);
     o.part = 0xffffffffu;
     if (vi * 3u + 2u < arrayLength(&hair_bind) && unpack4x8unorm(hair_bind[vi * 3u + 2u]).x > 0.0) { o.part = hair_bind[vi * 3u] & 0xffffu; }
     return o;
@@ -496,6 +500,7 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     }
     var o: FOut;
     var rgb = s.rgb;
+    if (PAPER) { o.color = vec4<f32>(rgb, height(i.world)); return o; }
     // Opt-in (scene.params.z, see CharacterGpu::premultiply_cutout): scale
     // by this fragment's own alpha. Opaque fragments already have alpha
     // 1.0 here, so this is a no-op for them; it only changes cutout (hair)
@@ -510,8 +515,15 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
 // discard rule), unshaded; the cutout pass then shades each pixel once, at depth Equal.
 @fragment
 fn fs_cut_depth(i: VOut) {
-    let a = (textureSample(t_base, samp, i.uv) * mat.color).a;
+    // PAPER: a blurred mask, so her hair is cut in whole pieces, without loose strands, and each
+    // strip has a pointed end.
+    let hair = PAPER && mat.flags.y != 0u;
+    let a = (textureSampleBias(t_base, samp, i.uv, select(0.0, PAPER_BLUR, hair)) * mat.color).a;
     if ((mat.flags.x & CUTOUT) != 0u && a < max(cut_at(), 0.5)) { discard; }
+    if (hair) {
+        let end = select(1.448, 1.383, i.swing.x < -0.055);
+        if (i.swing.y < end + 0.03 * abs(fract(strips(i.swing)) - 0.5)) { discard; }
+    }
 }
 
 // ...and its shaded pass: fs_main at 1x minus the discard, which would turn off early depth
@@ -521,7 +533,7 @@ fn fs_cut_depth(i: VOut) {
 @fragment
 fn fs_cut_equal(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     var o: FOut;
-    o.color = vec4<f32>(shade(i, front).rgb, 1.0);
+    o.color = vec4<f32>(shade(i, front).rgb, select(1.0, height(i.world), PAPER));
     return o;
 }
 
@@ -570,6 +582,41 @@ fn fs_soft(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     return o;
 }
 
+// PAPER: the frame's alpha is how near the camera each point is, for a later pass to lay her pieces'
+// shadows on each other: 0.2 at 25 cm behind the point the camera is a metre from, 1 at 25 cm before it.
+fn height(p: vec3<f32>) -> f32 { return 0.6 + 1.6 * clamp(1.0 - (cam.eye.z - p.z), -0.25, 0.25); }
+
+// A step from 0 to 1 at `at`, a pixel wide.
+fn cut(x: f32, at: f32) -> f32 { return clamp((x - at) / max(fwidth(x), 1e-4) + 0.5, 0.0, 1.0); }
+
+// PAPER: her hair is strips of paper fanned out around her crown, this many of them.
+const STRIPS: f32 = 34.0;
+const CROWN: vec2<f32> = vec2<f32>(0.005, -0.02);
+
+// PAPER: which strip a point of her hair is in, by where it is at rest (VOut's `swing`), so every
+// card there agrees: whole part the strip, fraction how far across it.
+fn strips(rest: vec3<f32>) -> f32 {
+    let at = rest.xz - CROWN;
+    return atan2(at.x, at.y) * STRIPS / 6.2832 + 0.35 * sin(rest.y * 38.0 + 30.0 * at.x);
+}
+
+// PAPER: each surface in its own flat colour, its shading cut into three sheets.
+fn paper(i: VOut, n: vec3<f32>, skin: bool) -> vec3<f32> {
+    let hair = mat.flags.y != 0u;
+    let albedo = (textureSampleBias(t_base, samp, i.uv, select(select(1.0, 0.5, skin), 6.0, hair)) * mat.color).rgb;
+    let turned = dot(n, normalize(vec3<f32>(0.45, 0.5, 0.75)));
+    var tone = 0.66 + 0.2 * cut(turned, 0.35) + 0.2 * cut(turned, 0.72);
+    if (hair) {
+        // Strips of paper, each its own shade, with a darker line where one lies over the next.
+        let u = strips(i.swing);
+        let strip = fract(sin(floor(u) * 12.9898) * 43758.547);
+        tone = 0.75 + 0.55 * strip + 0.3 * cut(turned, 0.45) + 0.3 * cut(turned, 0.8);
+        tone *= 1.0 - 0.4 * (1.0 - smoothstep(0.08, 0.2, fract(u)));
+    }
+    let full = scene.key_col.rgb * 0.7 + scene.fill_col.rgb * 0.3 + scene.front_col.rgb * 0.8 + 0.5 * (scene.sky.rgb + scene.ground.rgb);
+    return albedo * full * tone;
+}
+
 // Lit and tonemapped colour, and the base texture's alpha (as is).
 fn shade(i: VOut, front: bool) -> vec4<f32> {
     let flags = mat.flags.x;
@@ -590,6 +637,11 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     }
     let v = normalize(cam.eye.xyz - i.world);
     let skin = (flags & SKIN) != 0u;
+    if (PAPER && (flags & EYE) == 0u) {
+        let c = paper(i, n, skin) * scene.params.x;
+        if (scene.look.x > 0.5) { return vec4<f32>(display(c), base.a); }
+        return vec4<f32>(aces(c), base.a);
+    }
     var gloss = 24.0; var spec_k = 0.06;
     if (skin) { gloss = 18.0; spec_k = 0.12; }
     // Eyes have no gloss of their own (Blender's Eye: Specular 0): the shine is

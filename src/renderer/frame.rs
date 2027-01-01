@@ -239,9 +239,9 @@ impl Renderer {
             let mut b = mesh.bounds.transformed(&d.model);
             // Swaying vertices move up to about this far.
             b.radius += self.meshes.sway(d.handle);
-            let seen = cam_frustum.as_ref().map_or(true, |f| f.sees(&b));
+            let seen = cam_frustum.as_ref().is_none_or(|f| f.sees(&b));
             let casts = sun_frustum.as_ref().is_some_and(|f| f.sees(&b));
-            seen as u8 * SEEN | casts as u8 * CASTS
+            (seen as u8 * SEEN) | (casts as u8 * CASTS)
         };
         #[cfg(feature = "render3d")]
         let mut slot_vis: Vec<u8> = Vec::new();
