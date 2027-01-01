@@ -137,6 +137,9 @@ pub struct CharacterGpu {
     /// (`fs_masked`), used in its place when `premultiply_cutout` is set on
     /// a 4x target.
     cutout_masked: Option<wgpu::RenderPipeline>,
+    /// `CharacterGpuOpts::cutout_prepass`'s depth-only and depth-Equal
+    /// pipelines, drawn in place of `cutout` when set.
+    cutout_prepass: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// Cutouts' blended fringe ([`Lighting::cutout_soft`]).
     soft: wgpu::RenderPipeline,
     /// Whether the last [`CharacterGpu::upload`] asked for `soft`.

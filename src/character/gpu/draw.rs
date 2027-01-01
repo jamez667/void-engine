@@ -84,9 +84,13 @@ impl CharacterGpu {
         pass.set_vertex_buffer(0, self.pos_work.slice(..));
         pass.set_vertex_buffer(1, self.attrs.slice(..));
         pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
-        for cut in [false, true] {
-            let masked = self.cutout_masked.as_ref().filter(|_| self.premultiply_cutout);
-            pass.set_pipeline(if cut { masked.unwrap_or(&self.cutout) } else { &self.opaque });
+        let masked = self.cutout_masked.as_ref().filter(|_| self.premultiply_cutout);
+        let cut_pipes: Vec<&wgpu::RenderPipeline> = match &self.cutout_prepass {
+            Some((depth, equal)) => vec![depth, equal],
+            None => vec![masked.unwrap_or(&self.cutout)],
+        };
+        for (cut, pipe) in std::iter::once((false, &self.opaque)).chain(cut_pipes.into_iter().map(|p| (true, p))) {
+            pass.set_pipeline(pipe);
             for s in &self.submeshes {
                 let m = s.material as usize;
                 let (bg, flags) = &self.mats[m];

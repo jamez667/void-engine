@@ -109,8 +109,11 @@ const DENT_R: f32 = 0.03;
 // Layers further than this from a finger's centre (along her normal) are
 // out of reach: the far side of a limb, not a sleeve over the near side.
 const DENT_REACH: f32 = 0.05;
+// CharacterGpuOpts::lite sets both to 0 and LITE to true, by editing this source: keep these
+// lines as they are.
 const DENTS: i32 = 16;
 const JIGGLES: i32 = 4;
+const LITE: bool = false;
 // Pressed-in flesh goes somewhere: it rises in a ring around the press (at
 // SQUISH_AT widths out, peak SQUISH of the sink) and is pushed aside under it
 // (SPREAD of the sink), about the volume pressed in.
@@ -144,7 +147,8 @@ struct VIn {
 };
 
 struct VOut {
-    @builtin(position) clip: vec4<f32>,
+    // Invariant: CharacterGpuOpts::cutout_prepass shades at depth Equal to its own depth pass.
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -389,6 +393,25 @@ fn fs_main(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     return o;
 }
 
+// CharacterGpuOpts::cutout_prepass's depth pass: which cutout fragment is nearest (fs_main's 1x
+// discard rule), unshaded; the cutout pass then shades each pixel once, at depth Equal.
+@fragment
+fn fs_cut_depth(i: VOut) {
+    let a = (textureSample(t_base, samp, i.uv) * mat.color).a;
+    if ((mat.flags.x & CUTOUT) != 0u && a < max(cut_at(), 0.5)) { discard; }
+}
+
+// ...and its shaded pass: fs_main at 1x minus the discard, which would turn off early depth
+// testing on tile GPUs (Mesa's V3D) and so shade every hair card again. Every fragment here
+// passed the depth pass's alpha test, so it's solid: alpha 1, for a frame read back and
+// composited with its alpha.
+@fragment
+fn fs_cut_equal(i: VOut, @builtin(front_facing) front: bool) -> FOut {
+    var o: FOut;
+    o.color = vec4<f32>(shade(i, front).rgb, 1.0);
+    return o;
+}
+
 struct MaskedOut {
     @location(0) color: vec4<f32>,
     @builtin(sample_mask) mask: u32,
@@ -447,8 +470,11 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     }
     var n = normalize(i.normal);
     if (!front) { n = -n; }
-    let ts = textureSample(t_nrm, samp, i.uv).xy * 2.0 - 1.0;
-    n = perturb(n, i.world, i.uv, ts);
+    // LITE: no normal map (its sample and derivatives), nor the roughness map or room lights below.
+    if (!LITE) {
+        let ts = textureSample(t_nrm, samp, i.uv).xy * 2.0 - 1.0;
+        n = perturb(n, i.world, i.uv, ts);
+    }
     let v = normalize(cam.eye.xyz - i.world);
     let skin = (flags & SKIN) != 0u;
     var gloss = 24.0; var spec_k = 0.06;
@@ -461,9 +487,8 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     // rougher it is the broader and dimmer the highlight. 0.5 is about the stock gloss.
     // Where it has a map, that map's texel instead of the one value (only for what was given a
     // roughness at all: not skin, eyes or the hair, which keep theirs).
-    let rmap = textureSample(t_rough, samp, i.uv).r;
     var rough = select(-1.0, mat.surf.x, !skin && (flags & EYE) == 0u);
-    if (rough >= 0.0 && mat.surf.y > 0.5) { rough = rmap; }
+    if (!LITE && rough >= 0.0 && mat.surf.y > 0.5) { rough = textureSample(t_rough, samp, i.uv).r; }
     if (rough >= 0.0) {
         let a = max(rough * rough, 0.02);
         gloss = max(2.0 / (a * a) - 2.0, 1.0);
@@ -482,7 +507,7 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
     c += light(n, v, normalize(scene.front_dir.xyz), scene.front_col.rgb, skin, gloss, 0.0);
     // The room's lights near her, shadowed by the one overhead map.
     var pts = vec3<f32>(0.0);
-    for (var k = 0u; k < min(u32(lights.info.x), 16u); k++) {
+    for (var k = 0u; k < select(min(u32(lights.info.x), 16u), 0u, LITE); k++) {
         let l = lights.l[k];
         let to = l.pos_r.xyz - i.world;
         let d = length(to);
@@ -491,7 +516,7 @@ fn shade(i: VOut, front: bool) -> vec4<f32> {
             pts += light(n, v, to / max(d, 1e-4), l.col.rgb * t * t, skin, gloss, spec_k);
         }
     }
-    if (lights.info.x > 0.0) { c += pts * POINT_GAIN * shadow_at(i.world, normalize(i.normal) * select(-1.0, 1.0, front)); }
+    if (!LITE && lights.info.x > 0.0) { c += pts * POINT_GAIN * shadow_at(i.world, normalize(i.normal) * select(-1.0, 1.0, front)); }
     let hemi = mix(scene.ground.rgb, scene.sky.rgb, n.y * 0.5 + 0.5);
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.25;
     var lit = albedo * (c + hemi) + scene.sky.rgb * rim * albedo;

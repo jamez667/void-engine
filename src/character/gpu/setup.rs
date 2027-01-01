@@ -92,10 +92,22 @@ pub struct CharacterGpuOpts {
     /// it's also skipped on a device short of storage buffers, as the hair's
     /// is, and every garment is then skinned as exported.
     pub cloth: Option<fn(&str) -> ClothRole>,
+    /// Draw cutouts (her hair) in two passes on a 1x target: depth only
+    /// (`fs_cut_depth`, just the alpha test), then shaded at depth `Equal`,
+    /// so each pixel is shaded once however many hair cards cover it. For a
+    /// GPU where fragment shading is the cost (the Pi's V3D: layered hair
+    /// cards were ~70% of its frame). Ignored with MSAA, whose alpha to
+    /// coverage needs every card's partial coverage. Defaults to `false`.
+    pub cutout_prepass: bool,
+    /// A cheaper shader for a small GPU (the Pi's V3D, where this halved
+    /// the frame), for a view where nothing touches her: no fingertip dents
+    /// or soft-flesh jiggle (their per-vertex loops), and no normal map,
+    /// roughness map or room point lights. Defaults to `false`.
+    pub lite: bool,
 }
 
 impl Default for CharacterGpuOpts {
-    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true, cloth: None } }
+    fn default() -> Self { Self { hair_sim: true, shadows: true, sample_mask: true, cloth: None, cutout_prepass: false, lite: false } }
 }
 
 impl CharacterGpu {
@@ -305,7 +317,7 @@ impl CharacterGpu {
             entries: &[
                 tex_entry(0), tex_entry(1), tex_entry(4),
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -363,7 +375,14 @@ impl CharacterGpu {
         }).collect();
 
         // Pipelines.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(include_str!("../character.wgsl").into()) });
+        // `lite`: source edits, not override constants (naga 22's SPIR-V writer panics on an
+        // override as a loop bound).
+        let src = include_str!("../character.wgsl");
+        let src: std::borrow::Cow<str> = if !opts.lite { src.into() } else {
+            src.replace("const DENTS: i32 = 16;", "const DENTS: i32 = 0;").replace("const JIGGLES: i32 = 4;", "const JIGGLES: i32 = 0;")
+                .replace("const LITE: bool = false;", "const LITE: bool = true;").into()
+        };
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("character"), source: wgpu::ShaderSource::Wgsl(src) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("char"), bind_group_layouts: &[&frame_layout, &mat_layout], push_constant_ranges: &[] });
         let vbufs = [
             wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] },
@@ -392,6 +411,32 @@ impl CharacterGpu {
         let opaque = make(false, false);
         let cutout = make(true, false);
         let cutout_masked = (samples == 4 && opts.sample_mask).then(|| make(true, true));
+        // `cutout_prepass`'s two pipelines: depth only, then shaded at depth Equal.
+        let cutout_prepass = (samples == 1 && opts.cutout_prepass).then(|| {
+            let make = |depth: bool| {
+                let label = if depth { "char cutout depth" } else { "char cutout equal" };
+                log::info!("char gpu: creating render pipeline {label:?}");
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &vbufs, compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader, entry_point: if depth { "fs_cut_depth" } else { "fs_cut_equal" }, compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: if depth { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL } })],
+                    }),
+                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT, depth_write_enabled: depth,
+                        depth_compare: if depth { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::Equal },
+                        stencil: Default::default(), bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+                    multiview: None,
+                    cache: None,
+                })
+            };
+            (make(true), make(false))
+        });
         // Premultiplied over what's there, testing depth but not writing it.
         log::info!("char gpu: creating render pipeline \"char cutout soft\"");
         let soft = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -473,7 +518,7 @@ impl CharacterGpu {
             pos_base, pos_work, attrs, index, morph_ranges, morph_params, morph_bg, morph_pipe, bones, cam, scene, frame_bg, mats, mat_bufs, plain,
             mat_colors: c.materials.iter().map(|m| m.color).collect(),
             mat_names: c.materials.iter().map(|m| m.name.clone()).collect(), hidden: vec![false; c.materials.len()], rigid: vec![false; c.materials.len()], untextured: false, premultiply_cutout: false, debug_view: 0,
-            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
+            submeshes: c.submeshes.clone(), opaque, cutout, cutout_masked, cutout_prepass, soft, soft_on: Default::default(), lights, shadow_view, shadow_smp, shadow_bg, shadow_pipe, shadow_cut_pipe, lut, hair, cloth, hair_dt: None, pos_bytes: pos_bytes.len() as u64, samples, gpu_bytes,
         }
     }
 }
@@ -561,7 +606,7 @@ mod tests {
             // the 6-texel block minimum): 1 block * 16 bytes.
             mips: vec![vec![0; 64], vec![0; 16]],
         }]);
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
     }
 
     #[test]
@@ -598,7 +643,19 @@ mod tests {
     fn character_gpu_builds_with_shadows_off() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
+    }
+
+    /// `lite` edits the shader's source (see `new_with`): the edited shader, with `cutout_prepass`'s
+    /// pipelines, must still pass validation.
+    #[test]
+    fn character_gpu_builds_lite_with_cutout_prepass() {
+        let Some((device, queue)) = headless_device() else { return };
+        let c = VChar::default();
+        let src = include_str!("../character.wgsl");
+        for line in ["const DENTS: i32 = 16;", "const JIGGLES: i32 = 4;", "const LITE: bool = false;"] { assert!(src.contains(line), "{line}"); }
+        let gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 1, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: true, lite: true });
+        assert!(gpu.cutout_prepass.is_some());
     }
 
     /// The default path (`shadows: true`, same as plain `new`) still builds, so this option
@@ -616,6 +673,6 @@ mod tests {
     fn character_gpu_builds_with_sample_mask_off_at_4x_msaa() {
         let Some((device, queue)) = headless_device() else { return };
         let c = VChar::default();
-        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None });
+        let _gpu = CharacterGpu::new_with(&device, &queue, &c, wgpu::TextureFormat::Rgba8UnormSrgb, 4, CharacterGpuOpts { hair_sim: false, shadows: false, sample_mask: false, cloth: None, cutout_prepass: false, lite: false });
     }
 }
