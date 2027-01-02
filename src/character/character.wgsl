@@ -248,7 +248,7 @@ fn vs_main(v: VIn, @builtin(instance_index) rigid: u32, @builtin(vertex_index) v
     let swing = swung(vi);
     world += swing;
     // Moved with her soft flesh (not what's rigid: eyes, teeth).
-    if (rigid == 0u) { world += fleshed(v.pos, v.joints, v.weights); }
+    if (!LITE && rigid == 0u) { world += fleshed(v.pos, v.joints, v.weights); }
     // Pressed in by fingertips: wherever a finger reaches below this layer,
     // the layer moves in (along her body's normal there, the same for every
     // vertex so hard edges stay joined) to meet it: skin a little, a loose

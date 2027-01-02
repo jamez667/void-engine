@@ -101,9 +101,9 @@ pub struct CharacterGpuOpts {
     pub cutout_prepass: bool,
     /// A cheaper shader for a small GPU (the Pi's V3D, where this halved
     /// the frame), for a view where nothing touches her and her arms stay
-    /// put: no fingertip dents, soft-flesh jiggle or arm press (their
-    /// per-vertex loops), and no normal map,
-    /// roughness map or room point lights. Defaults to `false`.
+    /// put: no fingertip dents, soft-flesh jiggle, soft flesh or arm
+    /// press (their per-vertex loops), and no normal map, roughness map or
+    /// room point lights. Defaults to `false`.
     pub lite: bool,
     /// Drawn as cut paper: flat colours in a few shades, and the frame's alpha is how near each
     /// point is (the shader's `height`), not coverage, for the caller's own pass to lay shadows by.
